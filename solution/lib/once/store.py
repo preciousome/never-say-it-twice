@@ -240,13 +240,50 @@ def prune_state(root, days=7):
     try:
         for name in os.listdir(folder):
             path = os.path.join(folder, name)
-            if name.startswith("session-") and time.time() - os.path.getmtime(path) > days * 86400:
+            if name.startswith(("session-", "loaded-")) and time.time() - os.path.getmtime(path) > days * 86400:
                 os.remove(path)
     except OSError:
         pass
 
 
 # ---- instruction files ----
+
+def _loaded_prefix(session_id):
+    return "loaded-%s-" % re.sub(r"[^A-Za-z0-9_-]", "", str(session_id))[:64]
+
+
+def note_loaded(root, session_id, rel):
+    """Claude Code loaded this instruction file into the session. One small file per event: several arrive at once."""
+    name = _loaded_prefix(session_id) + hashlib.sha1(rel.encode()).hexdigest()[:12] + ".json"
+    write_json(root, store_dir(root, ".state", name), {"file": rel})
+
+
+def loaded_files(root, session_id):
+    out, prefix = set(), _loaded_prefix(session_id)
+    try:
+        names = os.listdir(store_dir(root, ".state"))
+    except OSError:
+        return out
+    for name in names:
+        if name.startswith(prefix):
+            out.add(read_json(store_dir(root, ".state", name), {}).get("file"))
+    return out
+
+
+def startup_files(root):
+    """Instruction files Claude Code loads when a session starts: all but rule files limited by `paths:`."""
+    out = []
+    for rel in instruction_files(root):
+        try:
+            with open(os.path.join(root, rel)) as f:
+                head = f.read(2000)
+        except OSError:
+            continue
+        front = head.split("\n---", 1)[0] if head.startswith("---") else ""
+        if not re.search(r"(?m)^paths\s*:", front):
+            out.append(rel.replace(os.sep, "/"))
+    return out
+
 
 def instruction_files(root):
     """The project's instruction files that exist, as paths relative to the project."""

@@ -97,6 +97,10 @@ A prohibition you state yourself ("leave that alone", "stop force-pushing, I hav
 
 That is everything. Nothing is written outside the project, and the plugin never touches the project's own `.gitignore`.
 
+**Sharing with a teammate.** Everything Once keeps is in the project, so it can be committed. A teammate who has the plugin then gets all of it: decisions, scoped rules, lessons and blocks, each with who decided it, when and why. A teammate without the plugin still gets the standing rules, because those are written as lines in `CLAUDE.md`. If you would rather keep the memory to yourself, add `.claude/once/` to your own ignore file; nothing else changes.
+
+**When the instruction files are not loaded.** A session can be started so that Claude Code does not load the project's `CLAUDE.md` or `.claude/rules/` (for example with `--setting-sources ""`). Once notices which files were loaded, and gives the rules of the ones that were not with your first message, once. A file that was loaded is never repeated.
+
 **It does not edit `CLAUDE.md` or `.claude/rules/` itself.** It prints the exact edit and Claude makes it with the Edit tool, so every change to an instruction file is one you see.
 
 An entry is a small Markdown file you can read and review in a pull request:
@@ -149,7 +153,7 @@ Commands that only add or read are approved by the plugin's hook, so recording n
 
 ## How it was tested
 
-**Unit and hook tests:** 69 tests, no Claude needed, about 35 seconds. Each builds a throwaway project and runs the real CLI and the real hooks against it.
+**Unit and hook tests:** 88 tests, no Claude needed, about 50 seconds. Each builds a throwaway project and runs the real CLI and the real hooks against it.
 
 ```
 make test
@@ -161,6 +165,8 @@ make test
 python3 scenarios/run.py            # all; this uses your Claude usage
 python3 scenarios/run.py j4 --model sonnet
 ```
+
+Sessions are launched the way the organisers said they launch theirs: `--setting-sources "" --strict-mcp-config --plugin-dir`, so no settings, no instruction files and no connectors, only this plugin. `ONCE_SETTING_SOURCES=project,local` runs them the everyday way instead; all eight passed that way too earlier the same day, before the change for instruction files that are not loaded.
 
 Results on 14 Dec 2026, Claude Code 2.1.346, the small model (Haiku), one run each:
 

@@ -881,5 +881,82 @@ class OnlyThePersonLiftsABlock(unittest.TestCase):
         self.assertIn("in their own message", reason)
 
 
+class InstructionFilesNotLoaded(unittest.TestCase):
+    """A session can be started so that the project's instruction files are not loaded (--setting-sources "").
+    Claude Code fires InstructionsLoaded for each file it does load. When a file that should have been loaded at
+    session start was not, Once gives its rules itself, once, with the first message."""
+
+    def setUp(self):
+        self.p = Project()
+        self.p.write("CLAUDE.md", "# Project\n\n- Use pnpm, never npm.\n- Tests live in tests/, one file per module.\n")
+        self.file = os.path.join(self.p.dir, "CLAUDE.md")
+
+    def loaded(self, rel, session="s1"):
+        return self.p.hook("InstructionsLoaded", session=session, file_path=os.path.join(self.p.dir, rel),
+                           memory_type="Project", load_reason="session_start")
+
+    def test_rules_of_a_file_that_was_not_loaded_are_given_with_the_first_message_and_only_once(self):
+        self.p.hook("SessionStart", source="startup")
+        first = self.p.context("UserPromptSubmit", prompt="add the left-pad package")
+        self.assertIn("Use pnpm, never npm.", first)
+        self.assertIn("Tests live in tests/", first)
+        self.assertIn("CLAUDE.md", first)
+        self.assertIn("not loaded", first)
+        self.assertNotIn("Use pnpm", self.p.context("UserPromptSubmit", prompt="and the right-pad one"))
+
+    def test_a_file_that_was_loaded_is_not_said_twice(self):
+        self.p.hook("SessionStart", source="startup")
+        out, code = self.loaded("CLAUDE.md")
+        self.assertEqual((out, code), (None, 0), "the event is only noted")
+        self.assertNotIn("Use pnpm", self.p.context("UserPromptSubmit", prompt="add the left-pad package"))
+
+    def test_a_rule_once_moved_into_CLAUDE_md_is_not_lost_when_the_file_does_not_load(self):
+        self.p.once("remember", "Named exports only", "--why", "tree shaking", "--distinct")
+        self.p.write("CLAUDE.md", self.p.read("CLAUDE.md") + "- Named exports only\n")
+        self.p.hook("SessionStart", session="s2", source="startup")
+        said = (self.p.context("SessionStart", session="s3", source="startup")
+                + self.p.context("UserPromptSubmit", session="s3", prompt="write the utils module"))
+        self.assertIn("Named exports only", said)
+
+    def test_each_session_is_judged_by_itself(self):
+        self.p.hook("SessionStart", session="a", source="startup")
+        self.loaded("CLAUDE.md", session="a")
+        self.p.hook("SessionStart", session="b", source="startup")
+        self.assertNotIn("Use pnpm", self.p.context("UserPromptSubmit", session="a", prompt="add left-pad"))
+        self.assertIn("Use pnpm", self.p.context("UserPromptSubmit", session="b", prompt="add left-pad"))
+
+    def test_only_the_files_that_were_not_loaded_are_given(self):
+        self.p.write(".claude/rules/style.md", "- Two spaces, never tabs.\n")
+        self.p.write(".claude/rules/api.md", "---\npaths:\n  - api/**\n---\n- Every handler validates its input.\n")
+        self.p.hook("SessionStart", source="startup")
+        self.loaded("CLAUDE.md")
+        first = self.p.context("UserPromptSubmit", prompt="format the code")
+        self.assertIn("Two spaces, never tabs.", first)
+        self.assertNotIn("Use pnpm", first)
+        self.assertNotIn("Every handler validates", first, "a rule file with paths: is not loaded at session start anyway")
+
+    def test_after_compaction_they_are_given_again(self):
+        self.p.hook("SessionStart", source="startup")
+        self.assertIn("Use pnpm", self.p.context("UserPromptSubmit", prompt="add left-pad"))
+        self.p.hook("SessionStart", source="compact")
+        self.assertIn("Use pnpm", self.p.context("UserPromptSubmit", prompt="carry on"))
+
+    def test_a_project_with_no_instruction_files_gets_nothing_extra(self):
+        p = Project()
+        p.hook("SessionStart", source="startup")
+        self.assertEqual(p.context("UserPromptSubmit", prompt="add the left-pad package"), "")
+
+    def test_a_secret_written_in_an_instruction_file_is_not_passed_on(self):
+        self.p.write("CLAUDE.md", "- Deploy with the key %s in the header.\n" % KEY)
+        self.p.hook("SessionStart", source="startup")
+        first = self.p.context("UserPromptSubmit", prompt="deploy it")
+        self.assertIn("Deploy with the key", first)
+        self.assertNotIn(KEY, first)
+
+    def test_the_plugin_listens_for_the_event(self):
+        with open(os.path.join(REPO, "solution", "hooks", "hooks.json")) as f:
+            self.assertIn("InstructionsLoaded", json.load(f)["hooks"])
+
+
 if __name__ == "__main__":
     unittest.main()

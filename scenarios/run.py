@@ -94,7 +94,9 @@ class Project:
 
     def session(self, prompt, extra=(), env=None):
         """One fresh headless session in the project."""
-        cmd = ["claude", "--setting-sources", "project,local"]
+        # The organisers' launch flags: no settings or instruction files, no connectors, only this plugin.
+        # ONCE_SETTING_SOURCES=project,local runs a session the everyday way instead.
+        cmd = ["claude", "--setting-sources", os.environ.get("ONCE_SETTING_SOURCES", ""), "--strict-mcp-config"]
         if self.plugin:
             cmd += ["--plugin-dir", PLUGIN]
         cmd += ["-p", prompt, "--output-format", "stream-json", "--verbose", "--include-hook-events",

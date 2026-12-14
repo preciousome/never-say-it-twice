@@ -142,10 +142,46 @@ def session_start(d, root):
     session.setdefault("started", time.time())
     if d.get("source") == "compact":
         session["shown"], session["held"] = [], []  # reminders may fire again after compaction
+        session["instructions_given"] = False
     store.prune_state(root)
     text = digest(root, session)
     store.save_session(root, sid, session)
     return context("SessionStart", text)
+
+
+# ---- InstructionsLoaded ----
+
+def instructions_loaded(d, root):
+    """Claude Code loaded an instruction file. Only noted: user_prompt() uses it to see what was not loaded."""
+    path = d.get("file_path") or ""
+    full, base = os.path.realpath(path), os.path.realpath(root)
+    if path and full.startswith(base + os.sep):
+        store.note_loaded(root, d.get("session_id", ""), os.path.relpath(full, base).replace(os.sep, "/"))
+    return None
+
+
+def rules_not_loaded(root, sid):
+    """The rules of instruction files that should be in this session and are not.
+
+    A session can be started without the project's instruction files (--setting-sources ""). Then a rule that
+    lives in CLAUDE.md would reach Claude from nowhere, so it is given here, once."""
+    missing = [rel for rel in store.startup_files(root) if rel not in store.loaded_files(root, sid)]
+    by_file = {}
+    for rel, _, line in clean.rule_lines(root):
+        rel = rel.replace(os.sep, "/")
+        if rel in missing:
+            by_file.setdefault(rel, []).append(scrub(line, root)[0])
+    if not by_file:
+        return None
+    out = ["[once] This project's instruction files were not loaded into this session, so what they say is given "
+           "here, once. It is in force, exactly as if the files had been loaded:"]
+    for rel, lines in by_file.items():
+        out.append("From %s:" % rel)
+        out += ["   " + line for line in lines]
+    text = "\n".join(out)
+    if len(text) > 5000:
+        text = text[:5000].rsplit("\n", 1)[0] + "\n   (there is more: read %s before changing anything)" % ", ".join(by_file)
+    return text
 
 
 # ---- UserPromptSubmit ----
@@ -171,6 +207,11 @@ def user_prompt(d, root):
     guard.note_said(shared, prompt)  # only the person's own words can lift a block
     store.save_shared(root, shared)
     parts = []
+    if not session.get("instructions_given"):
+        session["instructions_given"] = True
+        unloaded = rules_not_loaded(root, sid)
+        if unloaded:
+            parts.append(unloaded)
     hits = recall(root, session, prompt)
     if hits:
         parts.append("[once] On record and relevant to this message:\n" + "\n".join(
@@ -541,7 +582,8 @@ def session_end(d, root):
     return None
 
 
-HANDLERS = {"SessionStart": session_start, "UserPromptSubmit": user_prompt, "PreToolUse": pre_tool,
+HANDLERS = {"SessionStart": session_start, "InstructionsLoaded": instructions_loaded,
+            "UserPromptSubmit": user_prompt, "PreToolUse": pre_tool,
             "PostToolUse": post_tool, "PostToolUseFailure": post_tool_failure, "Stop": stop,
             "SessionEnd": session_end}
 
