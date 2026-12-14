@@ -1,0 +1,7 @@
+#!/bin/sh
+# Throwaway probe command (Step 1): shows whether a plugin's bin/ is on the Bash tool's PATH, and what it can see.
+echo "once-probe ran with: $*"
+echo "CLAUDE_PLUGIN_ROOT=${CLAUDE_PLUGIN_ROOT:-unset}"
+echo "CLAUDE_PLUGIN_DATA=${CLAUDE_PLUGIN_DATA:-unset}"
+echo "CLAUDE_PROJECT_DIR=${CLAUDE_PROJECT_DIR:-unset}"
+echo "pwd=$(pwd)"

@@ -1,0 +1,32 @@
+{
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/elsewhere",
+  "cwd": "/project",
+  "scratchpad_dir": "/tmp/session/scratchpad",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Read",
+  "tool_input": {
+    "file_path": "/project/ctx.txt"
+  },
+  "tool_response": {
+    "type": "text",
+    "file": {
+      "filePath": "ctx.txt",
+      "content": "context file\n",
+      "numLines": 2,
+      "startLine": 1,
+      "totalLines": 2
+    }
+  },
+  "tool_use_id": "toolu_FIXTURE",
+  "duration_ms": 2
+}

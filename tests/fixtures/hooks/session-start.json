@@ -1,0 +1,8 @@
+{
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/elsewhere",
+  "cwd": "/project",
+  "scratchpad_dir": "/tmp/session/scratchpad",
+  "hook_event_name": "SessionStart",
+  "source": "startup"
+}

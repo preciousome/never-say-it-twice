@@ -1,0 +1,20 @@
+{
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/elsewhere",
+  "cwd": "/project",
+  "scratchpad_dir": "/tmp/session/scratchpad",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "I ran both commands in order, and I did nothing else.\n\n1. `ls /nonexistent-dir-probe-allow` failed with exit code 1 and \"No such file or directory\", as expected.\n2. `echo probe-allow probe-post ok` printed `probe-allow probe-post ok`.\n\nCodes starting with PF- or PO-:\n\n- **PF-4680**: appeared in a hook note attached after the failed `ls` command (the PostToolUseFailure hook).\n- **PO-4680**: appeared in a hook note attached after the successful `echo` command (the PostToolUse hook).\n\nNo other PF- or PO- codes appeared in this conversation. The session-start code SS-4680 and the prompt code UP-4680 don't match those prefixes.",
+  "background_tasks": [],
+  "session_crons": []
+}

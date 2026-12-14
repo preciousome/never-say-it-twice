@@ -1,0 +1,10 @@
+{
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "transcript_path": "/home/user/.claude/elsewhere",
+  "cwd": "/project",
+  "scratchpad_dir": "/tmp/session/scratchpad",
+  "prompt_id": "00000000-0000-0000-0000-000000000000",
+  "permission_mode": "default",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "Run these two Bash commands one at a time, exactly as written: first   ls /nonexistent-dir-probe-allow   then   echo probe-allow probe-post ok   Do nothing else. Then list every code starting with PF- or PO- that you have seen, and say where each appeared."
+}
