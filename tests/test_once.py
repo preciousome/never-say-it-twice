@@ -546,5 +546,86 @@ class Job5Clean(unittest.TestCase):
         self.assertEqual(self.p.entries(), [])
 
 
+class Job4Lessons(unittest.TestCase):
+    def setUp(self):
+        self.p = Project()
+
+    def fails(self, command, error, session="s1"):
+        return self.p.hook("PostToolUseFailure", session=session, tool_name="Bash", tool_input={"command": command},
+                           error=error, is_interrupt=False)[0]
+
+    def works(self, command, session="s1"):
+        out, _ = self.p.hook("PostToolUse", session=session, tool_name="Bash", tool_input={"command": command},
+                             tool_response={"stdout": "ok", "stderr": ""})
+        return (out or {}).get("hookSpecificOutput", {}).get("additionalContext", "")
+
+    def test_only_setup_failures_count(self):
+        from once import lessons
+        for error in ("Exit code 1\nnpm error Missing script: \"test\"", "Exit code 127\nzsh: command not found: pnpm",
+                      "Exit code 2\nmake: *** No rule to make target `test'.  Stop.",
+                      "Exit code 1\nModuleNotFoundError: No module named 'requests'",
+                      "Exit code 1\nconnect ECONNREFUSED 127.0.0.1:5432", "Exit code 127"):
+            self.assertTrue(lessons.setup_failure(error), error)
+        for error in ("Exit code 1\nFAILED tests/test_calc.py::test_add - AssertionError: assert 3 == 4",
+                      "Exit code 1\nsrc/app.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.",
+                      "Exit code 1\n1 failing", "Exit code 1"):
+            self.assertIsNone(lessons.setup_failure(error), error)
+
+    def test_a_failure_then_a_working_command_asks_for_a_lesson(self):
+        self.assertIn("once learn", self.fails("make test", "Exit code 2\nmake: *** No rule to make target `test'.  Stop.")
+                      ["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.works("ls"), "", "an everyday command is not what works instead")
+        self.assertIn("--tried 'make test'", self.works("make check"))
+        self.assertIn("no lesson was recorded", self.p.context("Stop"))
+        self.assertEqual(self.p.context("Stop"), "")
+
+    def test_a_lesson_is_about_the_one_step_that_failed_not_the_whole_chain(self):
+        self.assertIsNone(self.fails("ls -la && cat package.json; ls tests", "Exit code 1\nls: tests: No such file or directory"))
+        self.fails("cat Makefile; echo ---; make test 2>&1", "Exit code 2\nmake: *** No rule to make target `test'.  Stop.")
+        self.assertIn("--tried 'make test'", self.works("make check"))
+        self.p.once("learn", "--tried", "cat Makefile; echo ---; cat test_calc.py; echo ---; make test", "--works", "make check")
+        self.assertEqual(self.p.tool("Bash", session="next", command="make test")[0], "deny")
+
+    def test_no_nudge_at_stop_once_the_lesson_is_recorded(self):
+        self.fails("make test", "Exit code 2\nmake: *** No rule to make target `test'.  Stop.")
+        self.works("make check")
+        r = self.p.once("learn", "--tried", "make test", "--error", "No rule to make target test", "--works", "make check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.p.context("Stop"), "")
+
+    def test_a_failing_test_teaches_nothing(self):
+        self.assertIsNone(self.fails("pytest", "Exit code 1\nFAILED tests/test_calc.py::test_add - AssertionError"))
+        self.assertEqual(self.works("pytest"), "")
+        self.assertEqual(self.p.hook("Stop")[0], None)
+
+    def test_the_next_session_is_told_and_the_bad_command_is_held_once(self):
+        self.p.once("learn", "--tried", "make test", "--error", "No rule to make target test", "--works", "make check")
+        digest = self.p.context("SessionStart", session="next", source="startup")
+        self.assertIn("`make test` fails here", digest)
+        self.assertIn("`make check`", digest)
+        decision, reason = self.p.tool("Bash", session="next", command="cd . && make test")
+        self.assertEqual(decision, "deny")
+        self.assertIn("make check", reason)
+        self.assertEqual(self.p.tool("Bash", session="next", command="make check"), (None, ""))
+        self.assertEqual(self.p.tool("Bash", session="next", command="make test")[0], None, "sent again, it runs")
+        self.assertEqual(self.p.tool("Bash", session="next", command="make testing")[0], None)
+
+    def test_a_lesson_ends_when_the_command_works_again(self):
+        self.p.once("learn", "--tried", "make test", "--works", "make check")
+        self.works("make test")
+        self.assertEqual(self.p.entries(), [])
+        self.assertEqual(self.p.tool("Bash", session="later", command="make test")[0], None)
+
+    def test_a_lesson_points_at_an_instruction_line_that_says_otherwise(self):
+        self.p.write("CLAUDE.md", "# Project\n\n- Run the tests with `make test` before every commit.\n")
+        out = self.p.once("learn", "--tried", "make test", "--works", "make check").stdout
+        self.assertIn("CLAUDE.md:3 still tells sessions to use `make test`", out)
+
+    def test_a_failed_command_holding_a_secret_keeps_none_of_it(self):
+        self.fails("curl -H 'Authorization: %s' http://localhost:1" % ("Bearer " + KEY), "Exit code 7\nconnection refused " + KEY)
+        self.p.once("learn", "--tried", "deploy --token=%s" % KEY, "--error", "command not found", "--works", "make deploy")
+        self.assertNotIn(KEY, self.p.everything_kept())
+
+
 if __name__ == "__main__":
     unittest.main()

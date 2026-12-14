@@ -4,7 +4,7 @@ import os
 import sys
 import time
 
-from . import audit, clean, hooks, match, store, until
+from . import audit, clean, hooks, lessons, match, store, until
 
 
 def fail(message):
@@ -13,6 +13,8 @@ def fail(message):
 
 
 def show(e):
+    if e.get("kind") == "lesson":
+        return "[%s] lesson, %s: %s" % (e["id"], e.get("status"), lessons.one_line(e))
     lines = ["[%s] %s" % (e["id"], e.get("text", ""))]
     lines.append("    %s, %s; decided by %s on %s" % (e.get("kind"), e.get("status"), e.get("who") or "unknown",
                                                     e.get("when")))
@@ -160,6 +162,28 @@ def cmd_audit(a, root):
     return 0
 
 
+def cmd_learn(a, root):
+    tried, works = lessons.main_step(a.tried) or lessons.normal(a.tried), lessons.normal(a.works)
+    if not tried or not works or tried == works:
+        return fail("give the command that failed and a different one that works")
+    for old in lessons.lessons(root):
+        if lessons.normal(old.get("tried")) == tried:
+            store.end_entry(root, old, "replaced by a newer lesson")
+            old["announced"] = True
+            store.save_entry(root, old)
+    error = " ".join((a.error or "").split())[:160]
+    e = {"id": store.new_id(root, tried), "kind": "lesson", "status": "active", "who": "learnt from a failure",
+         "when": store.today(), "mode": "hold", "strikes": 0, "source": "failure", "tried": tried, "error": error,
+         "works": works, "text": "`%s` fails here; use `%s`." % (tried, works), "why": " ".join((a.why or error).split())}
+    e = store.save_entry(root, e)
+    print("Learnt [%s]: %s" % (e["id"], lessons.one_line(e)))
+    for rel, number, line in clean.rule_lines(root):
+        if tried in line:
+            print("%s:%d still tells sessions to use `%s`:\n    %s\nProposed edit, to make with the Edit tool so the "
+                  "person sees it: change that line in place so that it names `%s`." % (rel, number, tried, line, works))
+    return 0
+
+
 def cmd_decline(a, root):
     e = store.find_entry(root, a.id)
     if not e or (e.get("home") or {}).get("state") != "pending":
@@ -240,6 +264,12 @@ def build_parser():
     t.add_argument("--because", default="")
     t.set_defaults(fn=cmd_retire)
     sub.add_parser("audit", help="end what is over; list stale references").set_defaults(fn=cmd_audit)
+    le = sub.add_parser("learn", help="record a command that fails here and the one that works")
+    le.add_argument("--tried", required=True)
+    le.add_argument("--works", required=True)
+    le.add_argument("--error", default="")
+    le.add_argument("--why", default="")
+    le.set_defaults(fn=cmd_learn)
     dc = sub.add_parser("decline", help="the person turned a proposed instruction-file edit down")
     dc.add_argument("id")
     dc.set_defaults(fn=cmd_decline)

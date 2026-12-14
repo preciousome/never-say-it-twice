@@ -54,6 +54,16 @@ Only a standing rule for the whole project gets a line in `CLAUDE.md`, one line.
 
 Anything temporary, anything for one folder or task, and every decision stays out of instruction files. Once brings those up itself, at the moment they apply.
 
+## When a command fails
+
+When a command fails because of how the project is set up (a script that is not there, a tool that is not installed, a service that has to be up first) and you find what works, record it, so that the next session does not fail the same way:
+
+```
+once learn --tried '<the command that failed>' --error '<the short error>' --works '<the command that works>'
+```
+
+If something has to run first, put the whole working sequence in `--works` (`'make db-up && make test'`). A failing test or a compile error is not a lesson: that is the work, not the setup.
+
 ## How to look things up
 
 - `once why <words or a path>` shows what is on record, with who, when and why.

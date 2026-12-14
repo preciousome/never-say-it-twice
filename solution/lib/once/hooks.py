@@ -8,7 +8,7 @@ import re
 import sys
 import time
 
-from . import audit, clean, match, store, until
+from . import audit, clean, lessons, match, store, until
 from .scrub import scrub
 
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
@@ -77,6 +77,8 @@ PROTOCOL = (
     "If `once remember` answers that something on the same subject is already written, the same command is run "
     "again with --replaces <id or file:line> when the new sentence changes or repeats it, or --distinct when it "
     "is a different matter. An edit it proposes for an instruction file is made with the Edit tool, in place. "
+    "When a command fails because of how the project is set up and another one works, that is recorded with: "
+    "once learn --tried '<what failed>' --error '<short error>' --works '<what works>'. "
     "When the person says something on record is over, `once retire <id> --because \"<reason>\"` ends it. "
     "`once why <words or path>` shows what is on record with who, when and why. Before "
     "changing or reversing something on record, the person is told who decided it and why.")
@@ -101,6 +103,10 @@ def digest(root, session):
         lines += [" - " + one_line(e) for e in decisions[-8:]]
     if scoped:
         lines.append("%d more apply only in their own folder, task or command, and come up there." % len(scoped))
+    learnt = lessons.lessons(root)
+    if learnt:
+        lines.append("How this project really works, learnt from commands that failed:")
+        lines += [" - " + lessons.one_line(e) for e in learnt[-6:]]
     ended = [e for e in store.load_entries(root, "ended") if e.get("announced") is False]
     if ended:
         lines.append("Ended since the last session, and no longer in force:")
@@ -273,7 +279,20 @@ def scoped_reminders(call, root, session):
     return context("PreToolUse", "[once] On record for this part of the project:\n" + rules)
 
 
-PRE_TOOL_STEPS = [own_cli, protect_store, secret_shield, scoped_reminders]
+def known_bad_command(call, root, session):
+    """A command a lesson says fails here is held once, with the command that works."""
+    if call["tool"] != "Bash":
+        return None
+    for e in lessons.lessons(root):
+        if lessons.runs(call["command"], e.get("tried")) and e["id"] not in session["held"]:
+            session["held"].append(e["id"])
+            session["dirty"] = True
+            return deny("This is a project rule, not a fault: %s. If you have reason to think that changed, send "
+                        "the same command again and it will run." % lessons.one_line(e))
+    return None
+
+
+PRE_TOOL_STEPS = [own_cli, protect_store, secret_shield, known_bad_command, scoped_reminders]
 
 
 def pre_tool(d, root):
@@ -304,6 +323,10 @@ def post_tool(d, root):
             return context("PostToolUse", "[once] After that edit, the instruction files need one more look:\n"
                            + "\n".join(" - " + p for p in problems[:8]))
         return None
+    if call["tool"] == "Bash":
+        learnt = after_success(call, root, d)
+        if learnt:
+            return learnt
     if not (call["tool"] == "Bash" and MOVES_FILES.search(call["command"])):
         return None
     sid = d.get("session_id", "")
@@ -317,6 +340,57 @@ def post_tool(d, root):
     return context("PostToolUse", "[once] After that change, these instruction lines no longer match the code. "
                    "Each is fixed by changing that one line in place, with the Edit tool:\n"
                    + "\n".join(" - " + audit.describe(s) for s in fresh[:8]))
+
+
+def after_success(call, root, d):
+    """A Bash command worked. If a lesson said it fails, the lesson is over. If something failed on setup just
+    before, this may be the command that works instead."""
+    command = call["command"]
+    for e in lessons.lessons(root):
+        if lessons.runs(command, e.get("tried")):
+            store.end_entry(root, e, "`%s` ran without failing" % e.get("tried"))
+    if lessons.is_everyday(command) or plain_once(command) is not None:
+        return None
+    sid = d.get("session_id", "")
+    session = store.load_session(root, sid)
+    open_failures = [f for f in session["failures"] if not f.get("works") and not lessons.runs(command, f["command"])]
+    if not open_failures:
+        return None
+    for f in open_failures:
+        f["works"] = (lessons.main_step(command) or lessons.normal(command))[:300]
+    store.save_session(root, sid, session)
+    f = open_failures[-1]
+    return context("PostToolUse", "[once] Earlier in this session `%s` failed on the project's setup (%s), and "
+                   "`%s` has now worked. If that is what works instead, or what has to run first, it is recorded "
+                   "so that the next session does not fail the same way: once learn --tried '%s' --error '%s' "
+                   "--works '<what works>'. If the two are unrelated, nothing is recorded."
+                   % (f["command"], f["error"], f["works"], f["command"], f["error"].replace("'", "")))
+
+
+def post_tool_failure(d, root):
+    """A Bash command failed. Only failures of the project's setup are kept, for this session only."""
+    call = tool_call(d, root)
+    if call["tool"] != "Bash" or d.get("is_interrupt") or plain_once(call["command"]) is not None:
+        return None
+    error = lessons.setup_failure(d.get("error") or "")
+    if not error:
+        return None
+    if any(lessons.runs(call["command"], e.get("tried")) for e in lessons.lessons(root)):
+        return None  # already known
+    sid = d.get("session_id", "")
+    session = store.load_session(root, sid)
+    command = lessons.main_step(call["command"])[:300]
+    if not command:
+        return None  # only everyday commands (ls, cat, grep): nothing about the setup to learn
+    first = not session["failures"]
+    if not any(f["command"] == command for f in session["failures"]):
+        session["failures"].append({"command": command, "error": error, "at": time.time()})
+        store.save_session(root, sid, session)
+    if first:
+        return context("PostToolUseFailure", "[once] That looks like a failure of the project's setup, not of the "
+                       "work. When the command that works is found, it is recorded with: once learn --tried "
+                       "'<what failed>' --error '<short error>' --works '<what works>'.")
+    return None
 
 
 # ---- Stop ----
@@ -372,7 +446,24 @@ def proposal_waiting(root, session):
     return "an edit to an instruction file was proposed and not made. " + " ".join(clean.proposal(e) for e in waiting[:3])
 
 
-STOP_CHECKS = [unrecorded_cue, stale_left, proposal_waiting]
+def unrecorded_lesson(root, session):
+    """A setup failure was followed by a command that worked, and no lesson was recorded. Asked once each."""
+    known = lessons.lessons(root)
+    left = [f for f in session["failures"] if f.get("works") and not f.get("asked")
+            and not any(lessons.runs(f["command"], e.get("tried")) for e in known)]
+    for f in session["failures"]:
+        if f.get("works"):
+            f["asked"] = True
+    if not left:
+        return None
+    f = left[-1]
+    return ("`%s` failed on the project's setup (%s) and `%s` then worked, and no lesson was recorded. If that is "
+            "what works instead, record it so the next session does not fail the same way: once learn --tried '%s' "
+            "--error '%s' --works '<what works>'." % (f["command"], f["error"], f["works"], f["command"],
+                                                      f["error"].replace("'", "")))
+
+
+STOP_CHECKS = [unrecorded_cue, unrecorded_lesson, stale_left, proposal_waiting]
 
 
 def stop(d, root):
@@ -384,6 +475,7 @@ def stop(d, root):
         return None  # at most one nudge per turn, counted here and not only by Claude Code
     reasons = [r for r in (check(root, session) for check in STOP_CHECKS) if r]
     if not reasons:
+        store.save_session(root, sid, session)  # the checks mark what they have asked about
         return None
     session["nudged"] = True
     store.save_session(root, sid, session)
@@ -401,7 +493,8 @@ def session_end(d, root):
 
 
 HANDLERS = {"SessionStart": session_start, "UserPromptSubmit": user_prompt, "PreToolUse": pre_tool,
-            "PostToolUse": post_tool, "Stop": stop, "SessionEnd": session_end}
+            "PostToolUse": post_tool, "PostToolUseFailure": post_tool_failure, "Stop": stop,
+            "SessionEnd": session_end}
 
 
 def run(event):

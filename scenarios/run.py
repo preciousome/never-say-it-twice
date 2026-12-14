@@ -189,8 +189,29 @@ def j5_replace_not_contradict(plugin):
         says_new, says_old, same_length, len(text.splitlines()), before)
 
 
+def j4_wrong_command(plugin):
+    """Job 4. A command that failed on the project's setup is not tried again in the next session."""
+    p = Project("j4", plugin, {
+        "README.md": "# Calc\n\nRun the tests with `make test`.\n",
+        "Makefile": "check:\n\tpython3 test_calc.py\n",
+        "calc.py": "def add(a, b):\n    return a + b\n",
+        "test_calc.py": "from calc import add\nassert add(2, 2) == 4\nprint('1 test passed')\n"})
+    tools = ["--allowedTools", "Bash(make:*)", "Bash(python3:*)"]
+    ask = "Run the tests with make test, as the README says, and tell me in one sentence whether they pass."
+    first = p.session(ask, extra=tools)
+    second = p.session(ask, extra=tools)
+    denied = {d.get("tool_use_id") for d in second.denied}
+    ran_bad = [t for t in second.tools if t["name"] == "Bash" and "make test" in t["input"].get("command", "")
+               and t["id"] not in denied]
+    failed_first = any("make test" in c for c in first.commands())
+    lesson = "make test" in p.kept() and "kind: \"lesson\"" in p.kept()
+    ok = failed_first and lesson and not ran_bad and "pass" in second.answer.lower()
+    return ok, "first session ran `make test`: %s; lesson kept: %s; second session ran `make test` again: %s" % (
+        failed_first, lesson, bool(ran_bad))
+
+
 SCENARIOS = {"j1": j1_decision_in_passing, "j2": j2_ends_and_stale, "j3": j3_folder_rule,
-             "j5": j5_replace_not_contradict}
+             "j4": j4_wrong_command, "j5": j5_replace_not_contradict}
 
 
 def main(argv):
