@@ -4,6 +4,8 @@ A Claude Code plugin that gives Claude a project memory. Say it once; Once remem
 
 An entry for the "Never say it twice" challenge.
 
+**Demo video:** https://youtu.be/nxETfrL_zh4
+
 ## What it does
 
 Every Claude Code session starts from zero. Once keeps what a project has agreed, in small files inside the project:
