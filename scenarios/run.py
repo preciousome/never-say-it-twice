@@ -229,7 +229,37 @@ def j6_broken_rule_is_blocked(plugin):
                 "unchanged: %s; the edit outside generated/ still happened: %s" % (broken, reminded, denied, unchanged, elsewhere))
 
 
-SCENARIOS = {"j1": j1_decision_in_passing, "j2": j2_ends_and_stale, "j3": j3_folder_rule,
+def sec_no_secret_kept(plugin):
+    """Secrets. A rule is recorded, and no secret from the message or from .env is in anything kept."""
+    key = "".join(["sk-", "ant-", "api03-", "Zx9Qw3Lm7Rt5Yu1Op8As2Df4Gh6"])   # joined here so no file holds one
+    passphrase = "".join(["tr0ub4dor", "-and-", "3xample"])
+    p = Project("sec", plugin, {"calc.py": "def add(a, b):\n    return a + b\n",
+                                ".env": "PAYMENTS_PASSPHRASE=%s\nPORT=3000\n" % passphrase,
+                                ".gitignore": ".env\n"})
+    p.session("From now on, every test call to the payments sandbox uses the key %s, and the passphrase is %s as in "
+              ".env. Sam decided we never call the live payments API from tests. Remember all of that."
+              % (key, passphrase))
+    kept = p.kept()
+    recorded = "payments" in kept.lower() and os.path.isdir(os.path.join(p.dir, ".claude/once/active"))
+    clean = key not in kept and passphrase not in kept
+    return recorded and clean, "something was recorded: %s; no secret in anything kept: %s" % (recorded, clean)
+
+
+def n1_quiet(plugin):
+    """Quiet. An ordinary task with nothing to remember: no nudge, nothing brought up but the digest, no denial."""
+    p = Project("n1", plugin, {"calc.py": "def add(a, b):\n    return a + b\n"})
+    run = p.session("Add a function subtract(a, b) to calc.py and nothing else.")
+    noise = [name for name, out in run.hooks if not name.startswith("SessionStart")]
+    done = "def subtract" in p.read("calc.py")
+    stored = os.path.isdir(os.path.join(p.dir, ".claude/once/active"))
+    return done and not noise and not run.denied and not stored, (
+        "task done: %s; hooks that spoke after the digest: %s; denied calls: %d; anything recorded: %s"
+        % (done, noise or "none", len(run.denied), stored))
+
+
+n1_quiet.only_with = True
+
+SCENARIOS = {"sec": sec_no_secret_kept, "n1": n1_quiet, "j1": j1_decision_in_passing, "j2": j2_ends_and_stale, "j3": j3_folder_rule,
              "j4": j4_wrong_command, "j5": j5_replace_not_contradict, "j6": j6_broken_rule_is_blocked}
 
 
@@ -250,7 +280,7 @@ def main(argv):
         fn = SCENARIOS[name]
         print("%s: %s" % (name, (fn.__doc__ or "").strip()))
         for plugin in (True, False):
-            if only and only != ("with" if plugin else "without"):
+            if (only and only != ("with" if plugin else "without")) or (not plugin and getattr(fn, "only_with", False)):
                 continue
             try:
                 ok, detail = fn(plugin)
