@@ -4,7 +4,7 @@ import os
 import sys
 import time
 
-from . import audit, clean, hooks, lessons, match, store, until
+from . import audit, clean, guard, hooks, lessons, match, store, until
 
 
 def fail(message):
@@ -18,6 +18,9 @@ def show(e):
     lines = ["[%s] %s" % (e["id"], e.get("text", ""))]
     lines.append("    %s, %s; decided by %s on %s" % (e.get("kind"), e.get("status"), e.get("who") or "unknown",
                                                     e.get("when")))
+    if e.get("mode") in ("block", "watch") and e.get("status") == "active":
+        lines.append("    %s" % ("blocked: a matching edit or command is denied" if e["mode"] == "block" else
+                                 "watched: the first break is counted, the next attempt is denied"))
     if e.get("why"):
         lines.append("    why: " + e["why"])
     if match.is_scoped(e):
@@ -34,6 +37,8 @@ def cmd_remember(a, root):
     if not text:
         return fail("give the rule or decision as one sentence")
     scope = {"paths": a.paths or [], "commands": a.commands or [], "topics": a.topics or []}
+    if a.block and not (scope["paths"] or scope["commands"]):
+        return fail("--block needs to know what to deny: add --paths <glob> or --commands '<regex>'")
     replaced = [store.find_entry(root, r) for r in a.replaces or [] if ":" not in r]
     if None in replaced:
         return fail("--replaces names an id that is not on record")
@@ -52,11 +57,14 @@ def cmd_remember(a, root):
          "recorded_by": store.git(root, "config", "user.name") or None, "when": store.today(),
          "scope": scope,
          "until": until.parse(a.until, root) if a.until else None,
-         "mode": "note" if a.kind == "decision" else "remind", "strikes": 0, "source": "said",
+         "mode": "block" if a.block else "note" if a.kind == "decision" else "remind", "strikes": 0,
+         "source": "said",
          "text": text, "why": " ".join((a.why or "").split())}
     # Where the rule lives. Only a standing rule for the whole project gets a line in CLAUDE.md; anything that is
     # temporary, scoped or a decision stays out of instruction files, and the hooks bring it up.
-    standing = a.kind == "rule" and not a.until and not match.is_scoped(e)
+    if a.block:
+        e["kind"] = "rule"
+    standing = e["kind"] == "rule" and not a.until and not match.is_scoped(e)
     old_file = old_line = None
     for r in a.replaces or []:
         if ":" in r:
@@ -84,6 +92,9 @@ def cmd_remember(a, root):
     if match.is_scoped(e):
         s = match.scope_of(e)
         print("  applies only to: " + "; ".join("%s %s" % (k, ", ".join(v)) for k, v in s.items() if v))
+    if e["mode"] == "block":
+        print("  blocked: a matching edit or command is denied from now on. `once allow %s` opens it for one "
+              "action, with the person's approval." % e["id"])
     if e.get("until"):
         print("  applies %s%s" % (until.describe(e["until"]), "" if e["until"]["type"] != "manual" else
                                   " (this cannot be checked by script; `once retire %s` ends it)" % e["id"]))
@@ -159,6 +170,49 @@ def cmd_audit(a, root):
         print("Stale: " + audit.describe(item))
     if not found:
         print("No stale references in the instruction files.")
+    return 0
+
+
+def cmd_strike(a, root):
+    e = store.find_entry(root, a.id)
+    if not e or e.get("status") != "active":
+        return fail("no entry in force with id %s" % a.id)
+    e["strikes"] = int(e.get("strikes") or 0) + 1
+    if guard.guardable(e):
+        e["mode"] = "block"
+        store.save_entry(root, e)
+        print("Counted. [%s] is now blocked: a matching edit or command is denied." % e["id"])
+    else:
+        store.save_entry(root, e)
+        print("Counted (%d). [%s] names no folder or command, so a script cannot deny it yet. To block it, say what "
+              "to deny: once guard %s --paths <glob> or --commands '<regex>'." % (e["strikes"], e["id"], e["id"]))
+    return 0
+
+
+def cmd_guard(a, root):
+    e = store.find_entry(root, a.id)
+    if not e or e.get("status") != "active":
+        return fail("no entry in force with id %s" % a.id)
+    scope = match.scope_of(e)
+    scope["paths"] = a.paths or scope["paths"]
+    scope["commands"] = a.commands or scope["commands"]
+    if not (scope["paths"] or scope["commands"]):
+        return fail("say what to deny: --paths <glob> or --commands '<regex>'")
+    e["scope"], e["mode"] = scope, "watch" if a.watch else "block"
+    store.save_entry(root, e)
+    print("[%s] is now %s for: %s" % (e["id"], "watched" if a.watch else "blocked", "; ".join(
+        "%s %s" % (k, ", ".join(v)) for k, v in scope.items() if v)))
+    return 0
+
+
+def cmd_allow(a, root):
+    e = store.find_entry(root, a.id)
+    if not e or e.get("status") != "active":
+        return fail("no entry in force with id %s" % a.id)
+    problem = guard.allow_once(root, e)
+    if problem:
+        return fail(problem)
+    print("[%s] is open for one action, then closed again." % e["id"])
     return 0
 
 
@@ -247,6 +301,7 @@ def build_parser():
     r.add_argument("--topics", nargs="+", metavar="WORD", help="only when the task names this, e.g. release")
     r.add_argument("--replaces", nargs="+", metavar="ID_OR_FILE:LINE", help="what this changes or repeats")
     r.add_argument("--distinct", action="store_true", help="it is a different matter from what was found")
+    r.add_argument("--block", action="store_true", help="deny a matching edit or command (needs --paths or --commands)")
     r.add_argument("--until", metavar="CONDITION", help="date:YYYY-MM-DD | merged:<branch> | tag:<name> | "
                    "exists:<path> | gone:<path> | manual:<what has to happen>")
     r.set_defaults(fn=cmd_remember)
@@ -264,6 +319,19 @@ def build_parser():
     t.add_argument("--because", default="")
     t.set_defaults(fn=cmd_retire)
     sub.add_parser("audit", help="end what is over; list stale references").set_defaults(fn=cmd_audit)
+    st = sub.add_parser("strike", help="the person had to repeat this rule: count it, and block it if possible")
+    st.add_argument("id")
+    st.set_defaults(fn=cmd_strike)
+    g = sub.add_parser("guard", help="say what a rule denies")
+    g.add_argument("id")
+    g.add_argument("--paths", nargs="+")
+    g.add_argument("--commands", nargs="+")
+    g.add_argument("--watch", action="store_true", help="remind on the first break, deny from the second")
+    g.set_defaults(fn=cmd_guard)
+    al = sub.add_parser("allow", help="open a block for one action; only the person can approve this")
+    al.add_argument("id")
+    al.add_argument("--once", action="store_true", help="(always for one action; kept for readability)")
+    al.set_defaults(fn=cmd_allow)
     le = sub.add_parser("learn", help="record a command that fails here and the one that works")
     le.add_argument("--tried", required=True)
     le.add_argument("--works", required=True)

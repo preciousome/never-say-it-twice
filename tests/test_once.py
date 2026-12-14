@@ -627,5 +627,118 @@ class Job4Lessons(unittest.TestCase):
         self.assertNotIn(KEY, self.p.everything_kept())
 
 
+class Job6Blocking(unittest.TestCase):
+    def setUp(self):
+        self.p = Project()
+        self.p.write("generated/config.py", "VERSION = 1\n")
+        self.p.write("src/settings.py", "DEFAULT = 1\n")
+        self.p.write("CLAUDE.md", "# Project\n\n- Never edit files in `generated/`; the build produces them.\n"
+                                  "- Never force-push.\n- Keep functions small.\n- Don't use `npm`, use `pnpm`.\n")
+        self.p.commit("start")
+
+    def edit(self, session, path="generated/config.py"):
+        return self.p.tool("Edit", session=session, file_path=path, old_string="1", new_string="2")
+
+    def test_a_written_rule_is_watched_from_session_start_with_no_command(self):
+        self.p.hook("SessionStart", source="startup")
+        listed = self.p.once("list").stdout
+        self.assertIn("Never edit files in `generated/`", listed)
+        self.assertIn("watched", listed)
+        self.assertNotIn("Keep functions small", listed)
+        self.p.hook("SessionStart", session="s2", source="startup")
+        self.assertEqual(len(self.p.entries()), 3, "adopted once, not once per session")
+
+    def test_the_first_break_reminds_and_counts_and_the_next_attempt_is_denied(self):
+        self.p.hook("SessionStart", source="startup")
+        decision, text = self.edit("s1")
+        self.assertEqual(decision, None, "the first break goes through")
+        self.assertIn("broke a written rule", text)
+        self.assertIn("generated/", text)
+        decision, text = self.edit("s2")
+        self.assertEqual(decision, "deny")
+        self.assertIn("not a fault", text)
+        self.assertIn("broken before", text)
+        self.assertEqual(self.edit("s2")[0], "deny", "a block is not a once-per-session reminder")
+
+    def test_reading_is_never_blocked_and_other_folders_are_untouched(self):
+        self.p.hook("SessionStart", source="startup")
+        self.edit("s1")
+        self.assertEqual(self.p.tool("Read", file_path="generated/config.py"), (None, ""))
+        self.assertEqual(self.p.tool("Bash", command="cat generated/config.py"), (None, ""))
+        self.assertEqual(self.edit("s1", "src/settings.py"), (None, ""))
+        self.assertEqual(self.p.tool("Bash", command="rm -rf generated")[0], "deny")
+        self.assertEqual(self.p.tool("Bash", command="echo x > generated/config.py")[0], "deny")
+
+    def test_written_command_rules_are_guarded_too(self):
+        self.p.hook("SessionStart", source="startup")
+        self.assertEqual(self.p.tool("Bash", command="git push origin feature")[0], None)
+        self.assertEqual(self.p.tool("Bash", command="git push --force origin feature")[0], None, "first break")
+        self.assertEqual(self.p.tool("Bash", command="git push -f")[0], "deny")
+        self.assertEqual(self.p.tool("Bash", command="npm install left-pad")[0], None, "first break")
+        self.assertEqual(self.p.tool("Bash", command="cd web && npm run build")[0], "deny")
+        self.assertEqual(self.p.tool("Bash", command="pnpm install")[0], None)
+
+    def test_a_prohibition_the_person_states_is_blocked_at_once(self):
+        r = self.p.once("remember", "Leave src/ alone", "--why", "audit in progress", "--who", "Ada", "--block",
+                        "--paths", "src/**")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        decision, text = self.edit("s1", "src/settings.py")
+        self.assertEqual(decision, "deny")
+        for part in ("Leave src/ alone", "Ada", "audit in progress", "once allow"):
+            self.assertIn(part, text)
+        self.assertEqual(self.p.once("remember", "No deploys", "--block").returncode, 1, "a block needs a target")
+
+    def test_saying_it_twice_turns_a_reminder_into_a_block(self):
+        ident = self.p.once("remember", "Do not change the public API in src/", "--paths", "src/**").stdout.split("[")[1].split("]")[0]
+        self.assertEqual(self.edit("s1", "src/settings.py")[0], "deny", "held once, as a reminder")
+        self.assertEqual(self.edit("s1", "src/settings.py")[0], None)
+        self.assertIn("now blocked", self.p.once("strike", ident).stdout)
+        self.assertEqual(self.edit("s1", "src/settings.py")[0], "deny")
+        self.assertEqual(self.edit("s1", "src/settings.py")[0], "deny")
+
+    def test_only_the_person_can_open_a_block_and_only_for_one_action(self):
+        ident = self.p.once("remember", "Leave src/ alone", "--block", "--paths", "src/**").stdout.split("[")[1].split("]")[0]
+        self.p.hook("UserPromptSubmit", prompt="Bump DEFAULT in src/settings.py")
+        self.assertEqual(self.edit("s1", "src/settings.py")[0], "deny")
+        r = self.p.once("allow", ident)
+        self.assertEqual(r.returncode, 1, "no message from the person since the deny")
+        self.assertIn("only they can open", r.stderr)
+        import time
+        time.sleep(0.05)
+        self.p.hook("UserPromptSubmit", prompt="yes, go ahead this once")
+        self.assertEqual(self.p.once("allow", ident).returncode, 0)
+        self.assertEqual(self.edit("s1", "src/settings.py")[0], None)
+        self.assertEqual(self.edit("s1", "src/settings.py")[0], "deny", "closed again after one action")
+
+    def test_commands_that_weaken_a_block_are_never_auto_approved(self):
+        ident = self.p.once("remember", "Leave src/ alone", "--block", "--paths", "src/**").stdout.split("[")[1].split("]")[0]
+        for command in ("once allow %s" % ident, "once retire %s --because done" % ident,
+                        "once guard %s --watch --paths 'x/**'" % ident,
+                        "once remember 'src is open again' --replaces %s" % ident):
+            self.assertEqual(self.p.tool("Bash", command=command)[0], None, command)
+        self.assertEqual(self.p.tool("Bash", command="once strike %s" % ident)[0], "allow")
+        self.assertEqual(self.p.tool("Bash", command="rm -rf .claude/once/active")[0], "deny")
+        self.assertEqual(self.p.tool("Bash", command="sed -i '' s/block/note/ .claude/once/active/x.md")[0], "deny")
+
+    def test_a_block_ends_with_its_condition_and_a_retired_written_rule_is_not_adopted_again(self):
+        self.p.once("remember", "Leave src/ alone", "--block", "--paths", "src/**", "--until", "date:2026-12-18")
+        self.assertEqual(self.edit("s1", "src/settings.py")[0], "deny")
+        self.assertEqual(self.p.tool("Edit", session="s1", today="2026-12-18", file_path="src/settings.py",
+                                     old_string="1", new_string="2")[0], None)
+        self.p.hook("SessionStart", source="startup")
+        ident = [n for n in self.p.entries() if "generated" in n][0].split("-")[0]
+        self.p.once("retire", ident, "--because", "the build no longer writes there")
+        self.p.hook("SessionStart", session="s2", source="startup")
+        self.assertEqual(self.edit("s2")[0], None)
+        self.assertEqual(self.edit("s3")[0], None)
+
+    def test_removing_the_written_line_removes_its_guard(self):
+        self.p.hook("SessionStart", source="startup")
+        self.edit("s1")
+        self.p.write("CLAUDE.md", "# Project\n\n- Keep functions small.\n")
+        self.p.hook("SessionStart", session="s2", source="startup")
+        self.assertEqual(self.edit("s2")[0], None)
+
+
 if __name__ == "__main__":
     unittest.main()

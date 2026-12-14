@@ -54,6 +54,20 @@ Only a standing rule for the whole project gets a line in `CLAUDE.md`, one line.
 
 Anything temporary, anything for one folder or task, and every decision stays out of instruction files. Once brings those up itself, at the moment they apply.
 
+## Rules that are enforced
+
+A reminder is a request; a block is a locked door. Use the door when the person forbids something precise, or has had to say it twice:
+
+```
+once remember "Leave legacy/ alone" --why "<reason>" --block --paths 'legacy/**' [--until merged:v2]
+once remember "No force-pushing" --why "<reason>" --block --commands 'git\s+push\b.*(--force|-f\b)'
+```
+
+- `--block` needs `--paths` or `--commands`: a script has to know what to deny. Reads are never blocked.
+- Prohibitions already written in `CLAUDE.md` or `.claude/rules/` are watched automatically: the first break goes through with a reminder and is counted, and the next attempt is denied.
+- When the person has to repeat a rule that is on record: `once strike <id>`.
+- When a call is denied, do not work around it. Tell the person what was denied and why. If they want it done, `once allow <id>` opens the block for one action; it asks for their approval.
+
 ## When a command fails
 
 When a command fails because of how the project is set up (a script that is not there, a tool that is not installed, a service that has to be up first) and you find what works, record it, so that the next session does not fail the same way:

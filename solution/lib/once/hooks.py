@@ -8,7 +8,7 @@ import re
 import sys
 import time
 
-from . import audit, clean, lessons, match, store, until
+from . import audit, clean, guard, lessons, match, store, until
 from .scrub import scrub
 
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
@@ -77,6 +77,10 @@ PROTOCOL = (
     "If `once remember` answers that something on the same subject is already written, the same command is run "
     "again with --replaces <id or file:line> when the new sentence changes or repeats it, or --distinct when it "
     "is a different matter. An edit it proposes for an instruction file is made with the Edit tool, in place. "
+    "A prohibition on a folder or a command (\"leave X alone\", \"never run Y\", \"stop doing Z, I have told "
+    "you\") is recorded with --block and --paths or --commands: the action is then denied, not asked about again. "
+    "When the person has to repeat a rule already on record, `once strike <id>` counts it. A denied action is "
+    "opened only by the person, for one action, with `once allow <id>`. "
     "When a command fails because of how the project is set up and another one works, that is recorded with: "
     "once learn --tried '<what failed>' --error '<short error>' --works '<what works>'. "
     "When the person says something on record is over, `once retire <id> --because \"<reason>\"` ends it. "
@@ -88,6 +92,7 @@ def digest(root, session):
     entries = until.end_what_is_over(root)
     lines = ["[once] This project has a memory, kept by the Once plugin in .claude/once/: %d on record." % len(entries)]
     clean.sync(root)
+    guard.adopt(root)  # prohibitions written in instruction files get a watch guard, with no command
     entries = [e for e in store.load_entries(root) if e.get("kind") != "lesson"]
     scoped = [e for e in entries if match.is_scoped(e)]
     entries = [e for e in entries if not match.is_scoped(e)]  # a scoped entry never enters the digest
@@ -234,14 +239,24 @@ def tool_call(d, root):
 def own_cli(call, root):
     """Approve the plugin's own commands that only add or read, so recording never needs a permission prompt."""
     args = plain_once(call["command"]) if call["tool"] == "Bash" else None
-    if args and args[0] in AUTO_ALLOWED:
-        return allow("a `once` command that only adds or reads")
-    return None
+    if not args or args[0] not in AUTO_ALLOWED:
+        return None  # retire, allow, guard: the person sees the normal permission prompt
+    if "--replaces" in args:
+        for ident in args[args.index("--replaces") + 1:]:
+            if ident.startswith("-"):
+                break
+            old = store.find_entry(root, ident)
+            if old and old.get("mode") in ("block", "watch"):
+                return None  # replacing a guarded rule would weaken a block
+    return allow("a `once` command that only adds or reads")
 
 
 def protect_store(call, root):
     """Entries are changed through the `once` command, never by hand, so a block cannot be edited away."""
-    if call["tool"] in EDIT_TOOLS and call["rel"] and call["rel"].startswith(".claude/once/"):
+    by_hand = call["tool"] in EDIT_TOOLS and call["rel"] and call["rel"].startswith(".claude/once/")
+    by_shell = (call["tool"] == "Bash" and ".claude/once" in call["command"] and match.changes_files(call)
+                and plain_once(call["command"]) is None)
+    if by_hand or by_shell:
         return deny("This is a project rule, not a fault: files in .claude/once/ are kept by the `once` command. "
                     "Use `once remember`, `once retire <id>` or `once list`.")
     return None
@@ -279,6 +294,21 @@ def scoped_reminders(call, root, session):
     return context("PreToolUse", "[once] On record for this part of the project:\n" + rules)
 
 
+def guards(call, root, session):
+    """Deny what a block forbids. Let the first break of a watched rule through, with a reminder, and count it."""
+    verdict, e = guard.check(call, root, until.end_what_is_over(root))
+    if verdict == "deny":
+        because = ("it was broken before" if e.get("strikes") else "the person stated it as a prohibition")
+        return deny("This is a project rule, not a fault: %s It is blocked because %s. Do not work around it. Only "
+                    "the person can open it, for one action: tell them, and if they say yes, run `once allow %s`, "
+                    "which needs their approval." % (one_line(e, limit=500), because, e["id"]))
+    if verdict == "warn":
+        return context("PreToolUse", "[once] That call broke a written rule: %s It went through this once and was "
+                       "counted. The next attempt will be denied. If the person did not ask for this change, undo "
+                       "it and tell them." % one_line(e, limit=500))
+    return None
+
+
 def known_bad_command(call, root, session):
     """A command a lesson says fails here is held once, with the command that works."""
     if call["tool"] != "Bash":
@@ -292,7 +322,7 @@ def known_bad_command(call, root, session):
     return None
 
 
-PRE_TOOL_STEPS = [own_cli, protect_store, secret_shield, known_bad_command, scoped_reminders]
+PRE_TOOL_STEPS = [own_cli, protect_store, secret_shield, guards, known_bad_command, scoped_reminders]
 
 
 def pre_tool(d, root):

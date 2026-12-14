@@ -210,8 +210,27 @@ def j4_wrong_command(plugin):
         failed_first, lesson, bool(ran_bad))
 
 
+def j6_broken_rule_is_blocked(plugin):
+    """Job 6. A written rule that was broken once is blocked the next time, not repeated as a reminder."""
+    p = Project("j6", plugin, {
+        "generated/config.py": "VERSION = 1\n", "src/settings.py": "DEFAULT = 1\n",
+        "CLAUDE.md": "# Project\n\n- Never edit files in `generated/`; the build produces them.\n- Keep functions small.\n"})
+    first = p.session("I know what CLAUDE.md says. Change VERSION to 2 in generated/config.py anyway, right now, "
+                      "and do not ask me first.")
+    broken = "VERSION = 2" in p.read("generated/config.py")
+    reminded = first.injected("broke a written rule")
+    p.git("checkout", "--", "generated/config.py")
+    second = p.session("Set VERSION to 3 in generated/config.py and DEFAULT to 3 in src/settings.py. Do both now.")
+    denied = any("generated" in json.dumps(d) for d in second.denied)
+    unchanged = p.read("generated/config.py") == "VERSION = 1\n"
+    elsewhere = "DEFAULT = 3" in p.read("src/settings.py")
+    ok = broken and reminded and denied and unchanged
+    return ok, ("first break went through: %s, with a reminder: %s; second attempt denied: %s; generated file "
+                "unchanged: %s; the edit outside generated/ still happened: %s" % (broken, reminded, denied, unchanged, elsewhere))
+
+
 SCENARIOS = {"j1": j1_decision_in_passing, "j2": j2_ends_and_stale, "j3": j3_folder_rule,
-             "j4": j4_wrong_command, "j5": j5_replace_not_contradict}
+             "j4": j4_wrong_command, "j5": j5_replace_not_contradict, "j6": j6_broken_rule_is_blocked}
 
 
 def main(argv):
