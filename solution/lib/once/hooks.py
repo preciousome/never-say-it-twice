@@ -1,0 +1,293 @@
+"""One function per hook event. Each takes the event's JSON and returns the JSON to print, or None for silence.
+
+A hook must never break a session: run() catches everything, logs one line, prints nothing and returns 0.
+"""
+import json
+import os
+import re
+import sys
+import time
+
+from . import match, store
+from .scrub import scrub
+
+EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
+# `once` commands that only add or read are approved by the hook. Anything that weakens a block is not.
+AUTO_ALLOWED = {"remember", "learn", "strike", "skip", "decline", "why", "list", "show", "audit", "lint", "review",
+                "doctor"}
+
+# Strong cues only: phrases people use when they state something that should outlast the conversation.
+CUES = re.compile(r"""(?ix)
+    \b(?: from\ now\ on | going\ forward | from\ here\ on | hands\ off
+      | leave\b[^.?!\n]{0,80}?\balone
+      | we(?:'ve|\ have)?\ (?:agreed|settled)
+      | (?<!not\ )(?<!n't\ )(?<!un)\b\w+\ decided\b
+      | we\ (?:use|run|ship|deploy|write|keep|prefer)\b[^.?!\n]{0,80}?\b(?:not|instead\ of|rather\ than)\b
+      | we(?:'ve|\ have)?\ (?:moved|switched|migrated)\ to | we\ no\ longer
+      | remember\ (?:that|this) | keep\ in\ mind | for\ future\ reference
+      | i(?:'ve|\ have)?\ (?:already\ )?told\ you | how\ many\ times
+      | by\ the\ way | btw
+      | (?:before|after)\ (?:any|every|each)\b
+      | until\b[^.?!\n]{0,60}?\b(?:merged|released|shipped|done|finished|back|live|over|deployed|approved)\b
+      | do(?:n't|\ not)\ ever
+    )
+    | (?:^|[.!?\n]\s*|,\s*|\band\s+|\bso\s+|\bplease\s+)(?:never(?!\ ?mind)|always)\b
+""")
+
+
+def context(event, text):
+    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+
+
+def deny(reason):
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}
+
+
+def allow(reason):
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                   "permissionDecisionReason": reason}}
+
+
+def one_line(e, why=True, limit=220):
+    """An entry on one line: text (who, when: why) [id]."""
+    by = store.by_line(e)
+    line = e.get("text", "")
+    extra = by + ((": " if by else "") + e["why"] if why and e.get("why") else "")
+    if extra:
+        line += " (%s)" % extra
+    if len(line) > limit:
+        line = line[:limit - 1] + "…"
+    return "%s [%s]" % (line, e["id"])
+
+
+# ---- SessionStart ----
+
+PROTOCOL = (
+    "How this memory is kept: when the person states a decision, a rule, a correction, or how the project really "
+    "works, it is recorded in the same turn with the `once` command, which is on PATH: "
+    "once remember \"<one sentence>\" --why \"<the reason they gave>\" --who \"<who decided>\" "
+    "[--kind decision]. `once why <words or path>` shows what is on record with who, when and why. Before "
+    "changing or reversing something on record, the person is told who decided it and why.")
+
+
+def digest(root, session):
+    entries = store.load_entries(root)
+    lines = ["[once] This project has a memory, kept by the Once plugin in .claude/once/: %d on record." % len(entries)]
+    rules = [e for e in entries if e.get("kind") == "rule"]
+    decisions = [e for e in entries if e.get("kind") == "decision"]
+    if rules:
+        lines.append("Rules in force:")
+        lines += [" - " + one_line(e) for e in rules[-10:]]
+    if decisions:
+        lines.append("Decisions on record:")
+        lines += [" - " + one_line(e) for e in decisions[-8:]]
+    lines.append(PROTOCOL)
+    return "\n".join(lines)[:6000]
+
+
+def session_start(d, root):
+    sid = d.get("session_id", "")
+    session = store.load_session(root, sid)
+    if d.get("source") == "compact":
+        session["shown"], session["held"] = [], []  # reminders may fire again after compaction
+    store.prune_state(root)
+    text = digest(root, session)
+    store.save_session(root, sid, session)
+    return context("SessionStart", text)
+
+
+# ---- UserPromptSubmit ----
+
+def recall(root, session, prompt):
+    """Entries the prompt is about, best first, at most three."""
+    keys = match.keywords(prompt)
+    scored = [(match.about(keys, e), e) for e in store.load_entries(root)]
+    scored = sorted((s for s in scored if s[0]), key=lambda s: -s[0])[:3]
+    return [e for _, e in scored]
+
+
+def user_prompt(d, root):
+    sid, prompt = d.get("session_id", ""), d.get("prompt", "") or ""
+    session = store.load_session(root, sid)
+    cue = CUES.search(prompt)
+    session["prompt_at"] = time.time()
+    session["cue"] = cue.group(0).strip()[:60] if cue else None
+    session["nudged"] = False
+    shared = store.load_shared(root)
+    shared["last_prompt"] = time.time()
+    store.save_shared(root, shared)
+    parts = []
+    hits = recall(root, session, prompt)
+    if hits:
+        parts.append("[once] On record and relevant to this message:\n" + "\n".join(
+            " - " + one_line(e, limit=500) for e in hits))
+        session["shown"] = sorted(set(session["shown"]) | {e["id"] for e in hits})
+    if cue:
+        parts.append("[once] This message may state a standing rule, a decision or a fact about the project "
+                     "(\"%s\"). If it does, it is recorded in this turn with `once remember`; if it does not, "
+                     "`once skip` says so." % session["cue"])
+    store.save_session(root, sid, session)
+    return context("UserPromptSubmit", "\n".join(parts)) if parts else None
+
+
+# ---- PreToolUse ----
+
+def plain_once(command):
+    """The arguments of a Bash command that is exactly one plain `once ...` call, else None.
+
+    Plain means nothing the shell would act on: no operators, no substitution, no redirection, no second line."""
+    out, word, quote, started = [], "", None, False
+    for c in command.strip():
+        if quote == "'":
+            if c == "'":
+                quote = None
+            else:
+                word += c
+        elif quote == '"':
+            if c == '"':
+                quote = None
+            elif c in "$`\\":
+                return None
+            else:
+                word += c
+        elif c in "'\"":
+            quote, started = c, True
+        elif c in " \t":
+            if started:
+                out.append(word)
+            word, started = "", False
+        elif c in ";&|<>$`\\\n(){}*?~#!":
+            return None
+        else:
+            word += c
+            started = True
+    if quote:
+        return None
+    if started:
+        out.append(word)
+    if out and os.path.basename(out[0]) == "once":
+        return out[1:]
+    return None
+
+
+def tool_call(d, root):
+    """What a tool call touches: its tool, command, and file path relative to the project (None if outside)."""
+    ti = d.get("tool_input") if isinstance(d.get("tool_input"), dict) else {}
+    path = ti.get("file_path") or ti.get("notebook_path") or ""
+    rel = None
+    if path:
+        full = os.path.realpath(path if os.path.isabs(path) else os.path.join(d.get("cwd") or root, path))
+        base = os.path.realpath(root)
+        if full == base or full.startswith(base + os.sep):
+            rel = os.path.relpath(full, base).replace(os.sep, "/")
+    new_text = "\n".join(str(ti.get(k, "")) for k in ("content", "new_string", "new_source"))
+    return {"tool": d.get("tool_name", ""), "command": ti.get("command", "") or "", "rel": rel, "new_text": new_text,
+            "cwd": d.get("cwd") or root}
+
+
+def own_cli(call, root):
+    """Approve the plugin's own commands that only add or read, so recording never needs a permission prompt."""
+    args = plain_once(call["command"]) if call["tool"] == "Bash" else None
+    if args and args[0] in AUTO_ALLOWED:
+        return allow("a `once` command that only adds or reads")
+    return None
+
+
+def protect_store(call, root):
+    """Entries are changed through the `once` command, never by hand, so a block cannot be edited away."""
+    if call["tool"] in EDIT_TOOLS and call["rel"] and call["rel"].startswith(".claude/once/"):
+        return deny("This is a project rule, not a fault: files in .claude/once/ are kept by the `once` command. "
+                    "Use `once remember`, `once retire <id>` or `once list`.")
+    return None
+
+
+def secret_shield(call, root):
+    """No secret goes into an instruction file."""
+    if call["tool"] in EDIT_TOOLS and call["rel"] and store.is_instruction_file(root, call["rel"]):
+        if scrub(call["new_text"], root)[1]:
+            return deny("This is a project rule, not a fault: this text looks like it holds a secret (a key, a "
+                        "token, a password or an .env value). Instruction files are kept between sessions, so "
+                        "refer to the secret by its name, never its value.")
+    return None
+
+
+PRE_TOOL_STEPS = [own_cli, protect_store, secret_shield]
+
+
+def pre_tool(d, root):
+    call = tool_call(d, root)
+    for step in PRE_TOOL_STEPS:
+        out = step(call, root) if step.__code__.co_argcount == 2 else step(call, root, d)
+        if out:
+            return out
+    return None
+
+
+# ---- Stop ----
+
+def recorded_since(root, when):
+    for status in ("active", "ended"):
+        for e in store.load_entries(root, status):
+            try:
+                if os.path.getmtime(e["_path"]) >= when - 1:
+                    return True
+            except OSError:
+                pass
+    return store.load_shared(root).get("skip_at", 0) >= when - 1
+
+
+def unrecorded_cue(root, session):
+    if session.get("cue") and not recorded_since(root, session.get("prompt_at", 0)):
+        return ("the person's last message read like a standing rule, a decision or a fact about the project "
+                "(\"%s\") and nothing was recorded. If it was one, it is recorded with: once remember "
+                "\"<one sentence>\" --why \"<reason>\" --who \"<who decided>\". If it was not, `once skip` says so."
+                % session["cue"])
+    return None
+
+
+STOP_CHECKS = [unrecorded_cue]
+
+
+def stop(d, root):
+    if d.get("stop_hook_active"):
+        return None
+    sid = d.get("session_id", "")
+    session = store.load_session(root, sid)
+    if session.get("nudged"):
+        return None  # at most one nudge per turn, counted here and not only by Claude Code
+    reasons = [r for r in (check(root, session) for check in STOP_CHECKS) if r]
+    if not reasons:
+        return None
+    session["nudged"] = True
+    store.save_session(root, sid, session)
+    return context("Stop", "[once] Before this turn ends: " + " Also: ".join(reasons))
+
+
+# ---- SessionEnd ----
+
+def session_end(d, root):
+    try:
+        os.remove(store.session_path(root, d.get("session_id", "")))
+    except OSError:
+        pass
+    return None
+
+
+HANDLERS = {"SessionStart": session_start, "UserPromptSubmit": user_prompt, "PreToolUse": pre_tool, "Stop": stop,
+            "SessionEnd": session_end}
+
+
+def run(event):
+    root = None
+    try:
+        d = json.load(sys.stdin)
+        root = store.find_root(d.get("cwd"))
+        handler = HANDLERS.get(event)
+        out = handler(d, root) if handler else None
+        if out:
+            sys.stdout.write(json.dumps(out))
+    except Exception as ex:  # never break a session
+        if root:
+            store.log(root, "%s failed: %s: %s" % (event, type(ex).__name__, ex))
+    return 0

@@ -128,7 +128,7 @@ These were not among the twelve questions, and each one changes something in the
 - **The tool list has no `MultiEdit`, `Glob` or `Grep`.** The `init` event of a session lists Bash, Edit, Write, Read and NotebookEdit as the file and shell tools.
 - **File-changing Bash commands need approval in `-p`; read-only ones do not.**
 - **Hook events the plan does not use exist:** InstructionsLoaded (which instruction file loaded, and why), PermissionDenied, PostToolBatch and FileChanged.
-- **A Stop hook can also return `hookSpecificOutput.additionalContext`.** The hooks reference calls it "non-error feedback" that keeps Claude working. I did not test it.
+- **A Stop hook can also return `hookSpecificOutput.additionalContext`.** The hooks reference calls it "non-error feedback" that keeps Claude working. Tested after the rulings, before the probe was removed: the Stop hook returned a planted request as context, Claude did it in one more turn, the second Stop arrived with `stop_hook_active: true`, and the stream carried no "stop hook problem" notice. So the plugin nudges this way and never blocks at Stop.
 
 ## Not tested
 
@@ -136,7 +136,6 @@ These were not among the twelve questions, and each one changes something in the
   - The person then said they had run the interactive check. When I looked, at 06:13 UTC on 14 Dec, the scratch project `/Users/Shared/once-probe/q1` held no `.probe/log.jsonl`, and Claude Code had no session recorded for that folder. So there is still no result. Either the session ran in another folder, where the probe does nothing because there is no `.probe/` folder, or it did not start.
 - **Hook deny with permissions bypassed.** The safety check of the session I ran in refused to start that run.
 - **Linux, an install from the marketplace, and compaction.**
-- **A Stop hook that returns `additionalContext`** in place of a block.
 
 ## Changes proposed to the plan
 

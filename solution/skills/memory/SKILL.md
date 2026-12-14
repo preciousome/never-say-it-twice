@@ -1,0 +1,39 @@
+---
+name: memory
+description: Use when the person states a decision, a rule, a correction, a preference that should last, or how the project really works ("we use X not Y", "leave that alone until…", "from now on…", "Sam decided…"), or asks why something is the way it is. Explains how to record it with the `once` command and how to look it up.
+---
+
+# Recording what the project agreed
+
+This project has a memory kept by the Once plugin. It is a set of small files in `.claude/once/`, written only by the `once` command, which is on PATH.
+
+## When to record
+
+Record in the same turn, before finishing, when the person:
+
+- states a decision and its reason ("we use Postgres for the queue; Redis kept dropping jobs");
+- states a rule ("named exports only", "leave `legacy/` alone until v2 is merged");
+- corrects you in a way that should hold next time;
+- says how the project really works ("tests need the database up first").
+
+Do not record a one-off instruction for the current task, a question, or anything already on record.
+
+## How to record
+
+```
+once remember "<one sentence, in the person's meaning>" --why "<the reason they gave>" --who "<who decided>" [--kind decision]
+```
+
+- `--kind decision` for a choice and its reason; the default is a rule.
+- `--who` is the person who decided, by name if they gave one. Leave it out when the person in the session decided.
+- `--why` is their reason, in their words. If they gave none, leave it out; do not invent one.
+- Never put a secret's value in a rule. Name it ("the Stripe key in `.env`"), never quote it.
+
+If the message held nothing to record, `once skip` says so.
+
+## How to look things up
+
+- `once why <words or a path>` shows what is on record, with who, when and why.
+- `once list` shows everything in force.
+
+Before changing or reversing something on record, tell the person who decided it, when and why, and ask.

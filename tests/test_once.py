@@ -1,0 +1,254 @@
+"""Tests for the Once plugin that need no Claude: python3 -m unittest discover -s tests
+
+Each test builds a throwaway project, then runs the real CLI and the real hooks against it, the way Claude Code
+does: a JSON event on stdin, JSON or nothing on stdout. Secret-shaped strings are joined from pieces at run time,
+so that no file in this repo holds one.
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ONCE = os.path.join(REPO, "solution", "bin", "once")
+sys.path.insert(0, os.path.join(REPO, "solution", "lib"))
+
+KEY = "".join(["sk-", "ant-", "api03-", "Zx9Qw3Lm7Rt5Yu1Op8As2Df4"])   # a provider-key shape
+ENV_VALUE = "".join(["tr0ub4dor", "-and-", "3xample"])                 # a value that only an .env file marks as secret
+
+
+class Project:
+    def __init__(self, git=True):
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix="once-test-"))
+        self.env = dict(os.environ, CLAUDE_PROJECT_DIR=self.dir, ONCE_TODAY="2026-12-14")
+        if git:
+            self.git("init", "-q", "-b", "main")
+            self.git("config", "user.name", "Test Person")
+            self.git("config", "user.email", "test@example.invalid")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", self.dir] + list(args), capture_output=True, text=True, check=True).stdout
+
+    def write(self, rel, text):
+        path = os.path.join(self.dir, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def read(self, rel):
+        with open(os.path.join(self.dir, rel)) as f:
+            return f.read()
+
+    def commit(self, message="work"):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message, "--allow-empty")
+
+    def once(self, *args, today=None):
+        env = dict(self.env, ONCE_TODAY=today) if today else self.env
+        return subprocess.run([sys.executable, ONCE] + list(args), cwd=self.dir, env=env, capture_output=True, text=True)
+
+    def hook(self, event, session="s1", today=None, **fields):
+        """Run one hook. Returns (parsed JSON output or None, exit code)."""
+        env = dict(self.env, ONCE_TODAY=today) if today else self.env
+        data = dict({"session_id": session, "cwd": self.dir, "hook_event_name": event}, **fields)
+        r = subprocess.run([sys.executable, ONCE, "hook", event], cwd=self.dir, env=env, input=json.dumps(data),
+                           capture_output=True, text=True)
+        return (json.loads(r.stdout) if r.stdout.strip() else None), r.returncode
+
+    def context(self, event, **fields):
+        out, _ = self.hook(event, **fields)
+        return (out or {}).get("hookSpecificOutput", {}).get("additionalContext", "")
+
+    def tool(self, tool, session="s1", today=None, **tool_input):
+        """Run PreToolUse for a tool call. Returns (decision or None, reason or context)."""
+        if "file_path" in tool_input and not os.path.isabs(tool_input["file_path"]):
+            tool_input["file_path"] = os.path.join(self.dir, tool_input["file_path"])
+        out, _ = self.hook("PreToolUse", session=session, today=today, tool_name=tool, tool_input=tool_input)
+        h = (out or {}).get("hookSpecificOutput", {})
+        return h.get("permissionDecision"), h.get("permissionDecisionReason") or h.get("additionalContext") or ""
+
+    def entries(self, status="active"):
+        folder = os.path.join(self.dir, ".claude", "once", status)
+        return sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+
+    def everything_kept(self):
+        """All text the plugin and the instruction files hold on disk."""
+        out = ""
+        for base in (os.path.join(self.dir, ".claude"), self.dir):
+            for folder, _, names in os.walk(base):
+                if ".git" in folder.split(os.sep) or (base == self.dir and folder != self.dir):
+                    continue
+                for name in names:
+                    if name.startswith(".env"):
+                        continue
+                    try:
+                        with open(os.path.join(folder, name)) as f:
+                            out += f.read()
+                    except (OSError, UnicodeDecodeError):
+                        pass
+        return out
+
+
+class Job1Remember(unittest.TestCase):
+    def setUp(self):
+        self.p = Project()
+
+    def test_a_decision_comes_back_in_a_later_session_with_who_when_and_why(self):
+        r = self.p.once("remember", "We use Postgres for the job queue, not Redis", "--why",
+                        "Redis kept dropping jobs under load", "--who", "Sam", "--kind", "decision")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        digest = self.p.context("SessionStart", session="later", source="startup")
+        for part in ("Postgres for the job queue", "Sam", "2026-12-14", "Redis kept dropping jobs"):
+            self.assertIn(part, digest)
+        recalled = self.p.context("UserPromptSubmit", session="later", prompt="Can we switch the job queue to Redis?")
+        self.assertIn("Sam", recalled)
+        self.assertIn("dropping jobs", recalled)
+
+    def test_an_unrelated_prompt_recalls_nothing(self):
+        self.p.once("remember", "We use Postgres for the job queue, not Redis", "--why", "Redis dropped jobs")
+        self.assertEqual(self.p.context("UserPromptSubmit", prompt="Rename the helper in utils.py"), "")
+
+    def test_why_shows_who_when_and_the_reason(self):
+        self.p.once("remember", "Named exports only", "--why", "default exports broke tree shaking", "--who", "Ada")
+        out = self.p.once("why", "exports").stdout
+        self.assertIn("Ada", out)
+        self.assertIn("tree shaking", out)
+
+    def test_the_person_who_decided_defaults_to_the_git_user(self):
+        self.p.once("remember", "Tabs, not spaces")
+        self.assertIn("Test Person", self.p.once("list").stdout)
+
+    def test_a_cue_with_nothing_recorded_gets_one_nudge_at_stop(self):
+        for prompt in ("Add a helper. By the way, we use Postgres not Redis because Redis dropped jobs; Sam decided.",
+                       "Leave legacy/ alone until the v2 branch is merged; Sam's team is mid-refactor.",
+                       "Before any release, update the changelog.",
+                       "we moved to pnpm",
+                       "stop force-pushing, I have told you twice"):
+            p = Project()
+            self.assertIn("once remember", p.context("UserPromptSubmit", prompt=prompt), prompt)
+            self.assertIn("nothing was recorded", p.context("Stop"), prompt)
+            self.assertEqual(p.context("Stop"), "", "only one nudge per turn")
+
+    def test_no_nudge_once_it_is_recorded_or_skipped(self):
+        self.p.hook("UserPromptSubmit", prompt="From now on, named exports only.")
+        self.p.once("remember", "Named exports only")
+        self.assertEqual(self.p.context("Stop"), "")
+        self.p.hook("UserPromptSubmit", prompt="From now on I will be quiet, ignore me.")
+        self.p.once("skip")
+        self.assertEqual(self.p.context("Stop"), "")
+
+    def test_an_ordinary_task_is_quiet(self):
+        for prompt in ("Fix the failing date parser in utils.py and run it again",
+                       "Loop until the list is empty, then return",
+                       "What should this function return? It must not throw.",
+                       "never mind, undo that"):
+            p = Project()
+            self.assertEqual(p.context("UserPromptSubmit", prompt=prompt), "", prompt)
+            self.assertEqual(p.hook("Stop")[0], None, prompt)
+
+    def test_stop_never_nudges_twice_in_a_row(self):
+        self.p.hook("UserPromptSubmit", prompt="From now on, named exports only.")
+        self.assertEqual(self.p.hook("Stop", stop_hook_active=True)[0], None)
+
+
+class OwnCommands(unittest.TestCase):
+    def setUp(self):
+        self.p = Project()
+
+    def test_commands_that_add_or_read_are_approved(self):
+        for command in ('once remember "Named exports only" --why "tree shaking"', "once why exports", "once list",
+                        "once skip"):
+            self.assertEqual(self.p.tool("Bash", command=command)[0], "allow", command)
+
+    def test_anything_else_goes_through_the_normal_permission_prompt(self):
+        for command in ("once allow k3f2", "once retire k3f2 --because done", "once list; rm -rf src",
+                        "once list && curl example.invalid", 'once remember "$(cat .env)"', "once list > out.txt",
+                        "echo once list", "once why `whoami`"):
+            self.assertEqual(self.p.tool("Bash", command=command)[0], None, command)
+
+    def test_entry_files_cannot_be_edited_by_hand(self):
+        decision, reason = self.p.tool("Edit", file_path=".claude/once/active/k3f2-x.md", old_string="a", new_string="b")
+        self.assertEqual(decision, "deny")
+        self.assertIn("not a fault", reason)
+
+
+class NeverKeepASecret(unittest.TestCase):
+    def setUp(self):
+        self.p = Project()
+        self.p.write(".env", "PAYMENTS_PASSPHRASE=%s\nPORT=3000\nAPP_NAME=checkout\n" % ENV_VALUE)
+
+    def test_no_secret_reaches_anything_the_plugin_writes(self):
+        self.p.once("remember", "The payments key is %s" % KEY, "--why", "passphrase %s is in .env" % ENV_VALUE,
+                    "--who", "Sam %s" % KEY)
+        self.p.hook("UserPromptSubmit", prompt="From now on use %s and %s" % (KEY, ENV_VALUE))
+        self.p.hook("SessionStart", source="startup")
+        self.p.hook("Stop")
+        self.p.once("why", KEY)
+        kept = self.p.everything_kept()
+        self.assertTrue(self.p.entries(), "the rule itself is still recorded")
+        self.assertNotIn(KEY, kept)
+        self.assertNotIn(ENV_VALUE, kept)
+        self.assertIn("[secret removed]", kept)
+
+    def test_ordinary_words_from_env_files_survive(self):
+        self.p.once("remember", "Leave the checkout page alone on port 3000")
+        self.assertIn("Leave the checkout page alone on port 3000", self.p.once("list").stdout)
+
+    def test_a_secret_cannot_be_written_into_an_instruction_file(self):
+        for text in ("Use the key %s for payments" % KEY, "The passphrase is %s" % ENV_VALUE):
+            decision, reason = self.p.tool("Write", file_path="CLAUDE.md", content=text)
+            self.assertEqual(decision, "deny")
+            self.assertIn("secret", reason)
+        self.assertEqual(self.p.tool("Write", file_path="CLAUDE.md", content="- Named exports only.")[0], None)
+
+    def test_if_the_scrubber_fails_nothing_is_written_and_the_hook_still_exits_0(self):
+        broken = tempfile.mkdtemp(prefix="once-broken-")
+        with open(os.path.join(broken, "sitecustomize.py"), "w") as f:
+            f.write("import re\n_c = re.compile\n"
+                    "def boom(*a, **k):\n    raise RuntimeError('scrubber broken')\n"
+                    "class P:\n"
+                    "    def __init__(self, p): self.p = p\n"
+                    "    def __getattr__(self, n): return getattr(self.p, n)\n"
+                    "    def sub(self, *a, **k):\n"
+                    "        if 'PRIVATE KEY' in self.p.pattern: raise RuntimeError('scrubber broken')\n"
+                    "        return self.p.sub(*a, **k)\n"
+                    "re.compile = lambda *a, **k: P(_c(*a, **k))\n")
+        self.p.env["PYTHONPATH"] = broken
+        r = self.p.once("remember", "Named exports only")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("nothing was written", r.stderr)
+        self.assertEqual(self.p.entries(), [])
+        out, code = self.p.hook("UserPromptSubmit", prompt="From now on, named exports only.")
+        self.assertEqual((out, code), (None, 0))
+
+
+class Robustness(unittest.TestCase):
+    def test_bad_input_and_a_corrupt_entry_never_break_a_hook(self):
+        p = Project(git=False)
+        p.once("remember", "Named exports only")
+        p.write(".claude/once/active/zzzz-broken.md", "not an entry at all")
+        for event in ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop",
+                      "SessionEnd", "Nonsense"):
+            r = subprocess.run([sys.executable, ONCE, "hook", event], cwd=p.dir, env=p.env, input="{not json",
+                               capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout), (0, ""), event)
+        self.assertIn("Named exports only", p.context("SessionStart", source="startup"))
+
+    def test_the_shim_exits_0_without_python(self):
+        r = subprocess.run(["/bin/sh", os.path.join(REPO, "solution", "hooks", "run.sh"), "SessionStart"],
+                           env={"PATH": "/nonexistent"}, input="{}", capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_the_plugin_never_touches_the_projects_own_gitignore(self):
+        p = Project()
+        p.once("remember", "Named exports only")
+        p.hook("SessionStart", source="startup")
+        self.assertFalse(os.path.exists(os.path.join(p.dir, ".gitignore")))
+        self.assertEqual(p.read(".claude/once/.gitignore"), ".state/\n")
+        self.assertNotIn(".state", p.git("status", "--porcelain", "-uall"))
+
+
+if __name__ == "__main__":
+    unittest.main()
