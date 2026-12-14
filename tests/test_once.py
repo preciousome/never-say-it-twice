@@ -332,5 +332,127 @@ class Job3Scope(unittest.TestCase):
         self.assertNotIn("changelog", out)
 
 
+class Job2Endings(unittest.TestCase):
+    def setUp(self):
+        self.p = Project()
+        self.p.write("legacy/old.py", "x = 1\n")
+        self.p.commit("start")
+
+    def rule(self, *until):
+        r = self.p.once("remember", "Leave legacy/ alone", "--why", "mid-refactor", "--who", "Sam", "--paths",
+                        "legacy/**", "--until", *until)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def held(self, session, today=None):
+        return self.p.tool("Edit", session=session, today=today, file_path="legacy/old.py", old_string="1",
+                           new_string="2")[0] == "deny"
+
+    def test_a_rule_ends_when_its_branch_is_merged_and_is_announced_once(self):
+        self.p.git("checkout", "-q", "-b", "v2")
+        self.p.write("legacy/new.py", "y = 2\n")
+        self.p.commit("v2 work")
+        self.p.git("checkout", "-q", "main")
+        self.rule("merged:v2")
+        self.assertTrue(self.held("before"))
+        self.assertEqual(self.p.entries("ended"), [])
+        self.p.git("merge", "-q", "--no-ff", "v2", "-m", "Merge branch v2")
+        digest = self.p.context("SessionStart", session="after", source="startup")
+        self.assertIn("ended: branch v2 was merged", digest)
+        self.assertEqual(self.p.entries("active"), [])
+        self.assertEqual(len(self.p.entries("ended")), 1)
+        self.assertFalse(self.held("after"))
+        self.assertNotIn("legacy", self.p.context("SessionStart", session="later", source="startup"))
+
+    def test_a_branch_with_nothing_on_it_yet_does_not_end_the_rule_at_once(self):
+        self.p.git("branch", "v2")
+        self.rule("merged:v2")
+        self.assertTrue(self.held("s1"))
+
+    def test_a_rule_ends_on_its_date_even_in_the_middle_of_a_session(self):
+        self.rule("date:2026-12-18")
+        self.assertTrue(self.held("s1", today="2026-12-17"))
+        self.assertFalse(self.held("s2", today="2026-12-18"))
+        self.assertEqual(self.p.entries("active"), [])
+
+    def test_a_rule_ends_when_a_path_appears_or_a_tag_exists(self):
+        self.rule("exists:docs/v2-done.md")
+        self.p.once("remember", "No schema changes", "--until", "tag:v2.0")
+        self.assertEqual(len(self.p.entries("active")), 2)
+        self.p.write("docs/v2-done.md", "done\n")
+        self.p.git("tag", "v2.0")
+        self.p.hook("SessionStart", source="startup")
+        self.assertEqual(self.p.entries("active"), [])
+
+    def test_a_condition_no_script_can_check_is_asked_about_and_ended_by_retire(self):
+        r = self.p.once("remember", "No merges to main", "--until", "manual:the release audit is over")
+        ident = r.stdout.split("[")[1].split("]")[0]
+        digest = self.p.context("SessionStart", source="startup")
+        self.assertIn("the release audit is over", digest)
+        self.assertIn("ask", digest)
+        self.assertEqual(self.p.once("retire", ident, "--because", "audit finished").returncode, 0)
+        self.assertNotIn("No merges", self.p.context("SessionStart", session="s2", source="startup"))
+
+    def test_without_git_a_branch_condition_becomes_a_question(self):
+        p = Project(git=False)
+        out = p.once("remember", "Leave legacy/ alone", "--until", "merged:v2").stdout
+        self.assertIn("cannot be checked", out)
+
+
+class Job2Stale(unittest.TestCase):
+    def setUp(self):
+        self.p = Project()
+        self.p.write("scripts/build.sh", "echo build\n")
+        self.p.write("src/app.py", "print('app')\n")
+        self.p.write("package.json", '{"scripts": {"test": "node test.js", "lint": "eslint ."}}')
+        self.p.write("CLAUDE.md", "# Project\n\n- Build with `scripts/build.sh`.\n- Lint with `npm run lint`.\n"
+                                  "- The app is in src/app.py and/or elsewhere; see https://example.invalid/a/b.\n")
+        self.p.commit("start")
+
+    def test_nothing_is_flagged_while_everything_matches(self):
+        self.assertNotIn("no longer match", self.p.context("SessionStart", source="startup"))
+
+    def test_a_renamed_file_is_flagged_with_its_new_name(self):
+        self.p.git("mv", "scripts/build.sh", "scripts/make-build.sh")
+        self.p.commit("rename")
+        digest = self.p.context("SessionStart", source="startup")
+        self.assertIn("CLAUDE.md line 3 names `scripts/build.sh`, which is gone", digest)
+        self.assertIn("`scripts/make-build.sh` now (renamed in", digest)
+
+    def test_a_stale_line_left_unfixed_is_asked_about_once_at_stop(self):
+        self.p.git("mv", "scripts/build.sh", "scripts/make-build.sh")
+        self.p.commit("rename")
+        self.p.hook("SessionStart", source="startup")
+        self.p.hook("UserPromptSubmit", prompt="What does src/app.py do?")
+        self.assertIn("scripts/make-build.sh", self.p.context("Stop"))
+        self.p.hook("UserPromptSubmit", prompt="And the tests?")
+        self.assertEqual(self.p.context("Stop"), "", "asked once per session")
+
+    def test_a_fixed_line_is_not_asked_about(self):
+        self.p.git("mv", "scripts/build.sh", "scripts/make-build.sh")
+        self.p.commit("rename")
+        self.p.hook("SessionStart", source="startup")
+        self.p.write("CLAUDE.md", self.p.read("CLAUDE.md").replace("scripts/build.sh", "scripts/make-build.sh"))
+        self.p.hook("UserPromptSubmit", prompt="What does src/app.py do?")
+        self.assertEqual(self.p.context("Stop"), "")
+
+    def test_a_moved_folder_and_a_missing_script_are_flagged(self):
+        self.p.git("mv", "src", "lib")
+        self.p.write("package.json", '{"scripts": {"test": "node test.js"}}')
+        self.p.commit("move")
+        out = self.p.once("audit").stdout
+        self.assertIn("`src/app.py`, which is gone; it is `lib/app.py` now", out)
+        self.assertIn("package script `lint`", out)
+        self.assertNotIn("and/or", out)
+        self.assertNotIn("example.invalid", out)
+
+    def test_a_move_in_the_middle_of_a_session_is_flagged_right_after_it(self):
+        self.p.hook("SessionStart", source="startup")
+        os.rename(os.path.join(self.p.dir, "scripts", "build.sh"), os.path.join(self.p.dir, "build.sh"))
+        out, _ = self.p.hook("PostToolUse", tool_name="Bash", tool_input={"command": "mv scripts/build.sh build.sh"})
+        text = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("`scripts/build.sh`, which is gone; it is `build.sh` now", text)
+        self.assertEqual(self.p.hook("PostToolUse", tool_name="Bash", tool_input={"command": "mv a b"})[0], None)
+
+
 if __name__ == "__main__":
     unittest.main()

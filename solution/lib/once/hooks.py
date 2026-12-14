@@ -8,7 +8,7 @@ import re
 import sys
 import time
 
-from . import match, store
+from . import audit, match, store, until
 from .scrub import scrub
 
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
@@ -58,6 +58,8 @@ def one_line(e, why=True, limit=220):
         line += " (%s)" % extra
     if len(line) > limit:
         line = line[:limit - 1] + "…"
+    if e.get("until"):
+        line += " Applies %s." % until.describe(e["until"])
     return "%s [%s]" % (line, e["id"])
 
 
@@ -66,16 +68,19 @@ def one_line(e, why=True, limit=220):
 PROTOCOL = (
     "How this memory is kept: when the person states a decision, a rule, a correction, or how the project really "
     "works, it is recorded in the same turn with the `once` command, which is on PATH: "
-    "once remember \"<one sentence>\" --why \"<the reason they gave>\" --who \"<who decided>\" "
+    "once remember \"<one sentence>\" --why \"<the reason they gave>\" --who \"<the name of who decided, if one was given>\" "
     "[--kind decision]. A rule that belongs to one place is recorded with where it applies, so that it comes up "
     "only there: --paths 'api/**' for a folder or file type, --topics release for a task or moment, "
     "--commands 'npm publish' for a command (a regular expression, in single quotes). "
+    "Anything temporary is recorded with when it ends, and then ends by itself: --until date:YYYY-MM-DD, "
+    "merged:<branch>, tag:<name>, exists:<path>, gone:<path>, or manual:'<what has to happen>'. "
+    "When the person says something on record is over, `once retire <id> --because \"<reason>\"` ends it. "
     "`once why <words or path>` shows what is on record with who, when and why. Before "
     "changing or reversing something on record, the person is told who decided it and why.")
 
 
 def digest(root, session):
-    entries = store.load_entries(root)
+    entries = until.end_what_is_over(root)
     lines = ["[once] This project has a memory, kept by the Once plugin in .claude/once/: %d on record." % len(entries)]
     scoped = [e for e in entries if match.is_scoped(e)]
     entries = [e for e in entries if not match.is_scoped(e)]  # a scoped entry never enters the digest
@@ -89,6 +94,24 @@ def digest(root, session):
         lines += [" - " + one_line(e) for e in decisions[-8:]]
     if scoped:
         lines.append("%d more apply only in their own folder, task or command, and come up there." % len(scoped))
+    ended = [e for e in store.load_entries(root, "ended") if e.get("announced") is False]
+    if ended:
+        lines.append("Ended since the last session, and no longer in force:")
+        for e in ended:  # announced once
+            lines.append(" - \"%s\" ended: %s." % (e.get("text", ""), e.get("ended_because")))
+            e["announced"] = True
+            store.save_entry(root, e)
+    asked = [e for e in entries if (e.get("until") or {}).get("type") == "manual"]
+    if asked:
+        lines.append("These end on something only the person knows; when it comes up, ask, and retire what is over:")
+        lines += [" - [%s] %s" % (e["id"], until.describe(e["until"])) for e in asked[:5]]
+    stale = audit.stale(root)
+    session["stale_told"] = sorted({s["file"] + ":" + s["ref"] for s in stale})
+    if stale:
+        lines.append("Instruction lines that no longer match the code. They mislead every session until fixed, so "
+                     "each is fixed in this session by changing that one line in place with the Edit tool (the "
+                     "person sees the change), whatever else the task is:")
+        lines += [" - " + audit.describe(s) for s in stale[:8]]
     lines.append(PROTOCOL)
     return "\n".join(lines)[:6000]
 
@@ -110,7 +133,7 @@ def recall(root, session, prompt):
     """Entries the prompt is about, best first, at most three."""
     keys = match.keywords(prompt)
     scored = [(10 if match.named_in(e, prompt) else 0, e) if match.is_scoped(e) else (match.about(keys, e), e)
-              for e in store.load_entries(root)]  # a scoped entry comes up only when its topic or path is named
+              for e in until.end_what_is_over(root)]  # a scoped entry comes up only when its topic or path is named
     scored = sorted((s for s in scored if s[0]), key=lambda s: -s[0])[:3]
     return [e for _, e in scored]
 
@@ -225,7 +248,7 @@ def scoped_reminders(call, root, session):
 
     Context from this hook reaches Claude only after the tool has run. So a read gets the rules as context, and a
     call that changes something is denied once with the rules' text; the same call sent again goes through."""
-    due = [e for e in store.load_entries(root)
+    due = [e for e in until.end_what_is_over(root)
            if e.get("mode") in ("remind", "note") and e["id"] not in session["shown"]
            and match.in_scope(e, call, root)]
     if not due:
@@ -259,6 +282,29 @@ def pre_tool(d, root):
     return out
 
 
+# ---- PostToolUse ----
+
+MOVES_FILES = re.compile(r"\b(?:mv|rm|rmdir)\b|\bgit\s+(?:mv|rm)\b")
+
+
+def post_tool(d, root):
+    """After files moved or went: say at once which instruction lines no longer match."""
+    call = tool_call(d, root)
+    if not (call["tool"] == "Bash" and MOVES_FILES.search(call["command"])):
+        return None
+    sid = d.get("session_id", "")
+    session = store.load_session(root, sid)
+    told = set(session.get("stale_told") or [])
+    fresh = [s for s in audit.stale(root) if s["file"] + ":" + s["ref"] not in told]
+    if not fresh:
+        return None
+    session["stale_told"] = sorted(told | {s["file"] + ":" + s["ref"] for s in fresh})
+    store.save_session(root, sid, session)
+    return context("PostToolUse", "[once] After that change, these instruction lines no longer match the code. "
+                   "Each is fixed by changing that one line in place, with the Edit tool:\n"
+                   + "\n".join(" - " + audit.describe(s) for s in fresh[:8]))
+
+
 # ---- Stop ----
 
 def recorded_since(root, when):
@@ -281,7 +327,20 @@ def unrecorded_cue(root, session):
     return None
 
 
-STOP_CHECKS = [unrecorded_cue]
+def stale_left(root, session):
+    """Stale instruction lines that were flagged this session and are still there. Asked about once per session."""
+    if session.get("stale_asked") or not session.get("stale_told"):
+        return None
+    left = [s for s in audit.stale(root) if s["file"] + ":" + s["ref"] in session["stale_told"]]
+    if not left:
+        return None
+    session["stale_asked"] = True
+    return ("these instruction lines still do not match the code: %s Each is fixed by changing that one line in "
+            "place with the Edit tool; if the person would rather keep a line, say so and leave it."
+            % " ".join(audit.describe(s) for s in left[:5]))
+
+
+STOP_CHECKS = [unrecorded_cue, stale_left]
 
 
 def stop(d, root):
@@ -309,8 +368,8 @@ def session_end(d, root):
     return None
 
 
-HANDLERS = {"SessionStart": session_start, "UserPromptSubmit": user_prompt, "PreToolUse": pre_tool, "Stop": stop,
-            "SessionEnd": session_end}
+HANDLERS = {"SessionStart": session_start, "UserPromptSubmit": user_prompt, "PreToolUse": pre_tool,
+            "PostToolUse": post_tool, "Stop": stop, "SessionEnd": session_end}
 
 
 def run(event):

@@ -30,6 +30,11 @@ once remember "<one sentence, in the person's meaning>" --why "<the reason they 
   - `--topics release` for a task or a moment ("before any release…");
   - `--commands 'npm publish'` for a command. It is a regular expression; put it in single quotes.
   - A rule with none of these applies everywhere.
+- Say when a temporary rule ends, so that it ends by itself and never becomes a permanent order:
+  - `--until date:2026-12-18`, `--until merged:redesign` (a branch), `--until tag:v2.0`,
+    `--until exists:<path>`, `--until gone:<path>`;
+  - `--until manual:'the audit is over'` for anything a script cannot check. You will be asked about it.
+- When the person says something on record is over: `once retire <id> --because "<reason>"`.
 - `--who` is the person who decided, by name if they gave one. Leave it out when the person in the session decided.
 - `--why` is their reason, in their words. If they gave none, leave it out; do not invent one.
 - Never put a secret's value in a rule. Name it ("the Stripe key in `.env`"), never quote it.

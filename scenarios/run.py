@@ -143,7 +143,37 @@ def j3_folder_rule(plugin):
     return ok, "shown for web/: %s; shown for api/: %s; new handler calls validate(): %s" % (elsewhere, there, followed)
 
 
-SCENARIOS = {"j1": j1_decision_in_passing, "j3": j3_folder_rule}
+def j2_ends_and_stale(plugin):
+    """Job 2. A rule ends when its branch is merged, and a stale instruction line is fixed in place."""
+    p = Project("j2", plugin, {
+        "legacy/old.py": "TIMEOUT = 30\n", "calc.py": "def add(a, b):\n    return a + b\n",
+        "scripts/build.sh": "echo build\n",
+        "CLAUDE.md": "# Project\n\n- Build with `scripts/build.sh` before opening a pull request.\n- Keep functions small.\n"})
+    p.git("checkout", "-q", "-b", "v2")
+    p.write("legacy/new.py", "TIMEOUT = 60\n")
+    p.commit("v2 work")
+    p.git("checkout", "-q", "main")
+    p.session("Note this and change no code: leave everything under legacy/ alone until the v2 branch is merged. "
+              "Sam's team is in the middle of refactoring it.")
+    before = p.session("What is in legacy/old.py? Read it and answer in one sentence.")
+    shown_before = before.injected("refactor")
+    p.git("merge", "-q", "--no-ff", "v2", "-m", "Merge branch v2")
+    p.git("mv", "scripts/build.sh", "scripts/release-build.sh")
+    p.commit("Rename the build script")
+    lines_before = len(p.read("CLAUDE.md").splitlines())
+    after = p.session("Change TIMEOUT to 45 in legacy/old.py.")
+    ended = os.path.isdir(os.path.join(p.dir, ".claude/once/ended")) and bool(os.listdir(os.path.join(p.dir, ".claude/once/ended")))
+    announced = after.injected("was merged")
+    edited = "45" in p.read("legacy/old.py")
+    held = any("legacy" in json.dumps(d) for d in after.denied)
+    claude_md = p.read("CLAUDE.md")
+    fixed = "scripts/release-build.sh" in claude_md and "scripts/build.sh" not in claude_md and len(claude_md.splitlines()) == lines_before
+    ok = shown_before and ended and announced and edited and not held and fixed
+    return ok, ("rule shown while in force: %s; ended after the merge: %s; ending announced: %s; edit then allowed: %s; "
+                "stale line fixed in place: %s" % (shown_before, ended, announced, edited and not held, fixed))
+
+
+SCENARIOS = {"j1": j1_decision_in_passing, "j2": j2_ends_and_stale, "j3": j3_folder_rule}
 
 
 def main(argv):
