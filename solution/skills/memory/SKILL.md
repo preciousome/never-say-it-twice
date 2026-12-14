@@ -25,6 +25,11 @@ once remember "<one sentence, in the person's meaning>" --why "<the reason they 
 ```
 
 - `--kind decision` for a choice and its reason; the default is a rule.
+- Say where a rule applies, so that it comes up only there and stays out of everything else:
+  - `--paths 'api/**'` for a folder or a file type (`'*.sql'`);
+  - `--topics release` for a task or a moment ("before any release…");
+  - `--commands 'npm publish'` for a command. It is a regular expression; put it in single quotes.
+  - A rule with none of these applies everywhere.
 - `--who` is the person who decided, by name if they gave one. Leave it out when the person in the session decided.
 - `--why` is their reason, in their words. If they gave none, leave it out; do not invent one.
 - Never put a secret's value in a rule. Name it ("the Stripe key in `.env`"), never quote it.

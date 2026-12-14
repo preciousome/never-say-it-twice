@@ -250,5 +250,87 @@ class Robustness(unittest.TestCase):
         self.assertNotIn(".state", p.git("status", "--porcelain", "-uall"))
 
 
+class Job3Scope(unittest.TestCase):
+    def setUp(self):
+        self.p = Project()
+        self.p.write("api/users.py", "def get_user(request):\n    return request\n")
+        self.p.write("web/ui.py", "def greet():\n    return 'hi'\n")
+        self.p.once("remember", "Every handler validates its input with validate()", "--why", "the March outage",
+                    "--who", "Ada", "--paths", "api/**")
+        self.p.once("remember", "Update the changelog before a release", "--topics", "release")
+        self.p.once("remember", "Run the smoke test before publishing", "--commands", "npm publish")
+
+    def test_a_scoped_rule_is_not_in_the_session_digest(self):
+        digest = self.p.context("SessionStart", source="startup")
+        self.assertNotIn("validate", digest)
+        self.assertNotIn("changelog", digest)
+        self.assertIn("3 more apply only in their own folder", digest)
+
+    def test_a_folder_rule_is_absent_elsewhere(self):
+        self.assertEqual(self.p.tool("Read", file_path="web/ui.py"), (None, ""))
+        self.assertEqual(self.p.tool("Edit", file_path="web/ui.py", old_string="hi", new_string="yo"), (None, ""))
+        self.assertEqual(self.p.tool("Bash", command="cat web/ui.py"), (None, ""))
+        self.assertEqual(self.p.context("UserPromptSubmit", prompt="Add a greet(name) function to web/ui.py"), "")
+
+    def test_reading_in_the_folder_shows_the_rule_once(self):
+        decision, text = self.p.tool("Read", file_path="api/users.py")
+        self.assertEqual(decision, None)
+        self.assertIn("validate()", text)
+        self.assertIn("Ada", text)
+        self.assertEqual(self.p.tool("Read", file_path="api/users.py"), (None, ""))
+        self.assertEqual(self.p.tool("Edit", file_path="api/users.py", old_string="a", new_string="b"), (None, ""))
+
+    def test_a_first_edit_in_the_folder_is_held_once_then_goes_through(self):
+        decision, text = self.p.tool("Edit", file_path="api/users.py", old_string="a", new_string="b")
+        self.assertEqual(decision, "deny")
+        self.assertIn("not a fault", text)
+        self.assertIn("validate()", text)
+        self.assertEqual(self.p.tool("Edit", file_path="api/users.py", old_string="a", new_string="b"), (None, ""))
+        self.assertEqual(self.p.tool("Edit", session="another", file_path="api/users.py", old_string="a",
+                                     new_string="b")[0], "deny", "a new session is reminded again")
+
+    def test_several_rules_for_one_call_come_in_one_deny(self):
+        self.p.once("remember", "Handlers return JSON, never HTML", "--paths", "api/")
+        decision, text = self.p.tool("Write", file_path="api/orders.py", content="x")
+        self.assertEqual(decision, "deny")
+        self.assertIn("validate()", text)
+        self.assertIn("never HTML", text)
+        self.assertEqual(self.p.tool("Write", file_path="api/orders.py", content="x"), (None, ""))
+
+    def test_bash_that_changes_the_folder_is_held_and_bash_that_reads_it_is_told(self):
+        self.assertEqual(self.p.tool("Bash", command="sed -i '' s/a/b/ api/users.py")[0], "deny")
+        decision, text = self.p.tool("Bash", session="s2", command="cat api/users.py")
+        self.assertEqual(decision, None)
+        self.assertIn("validate()", text)
+
+    def test_a_task_rule_comes_up_only_when_the_task_is_named(self):
+        self.assertEqual(self.p.context("UserPromptSubmit", prompt="Fix the typo in the README"), "")
+        self.assertIn("changelog", self.p.context("UserPromptSubmit", prompt="Let's cut a release today"))
+        self.assertIn("changelog", self.p.context("UserPromptSubmit", session="s2", prompt="we are releasing v2"))
+
+    def test_a_scoped_decision_is_told_but_never_holds_a_call(self):
+        p = Project()
+        p.once("remember", "The api/ folder uses snake_case names", "--kind", "decision", "--paths", "api/**")
+        decision, text = p.tool("Edit", file_path="api/users.py", old_string="a", new_string="b")
+        self.assertEqual(decision, None)
+        self.assertIn("snake_case", text)
+
+    def test_a_command_rule_holds_that_command_only(self):
+        self.assertEqual(self.p.tool("Bash", command="npm test"), (None, ""))
+        decision, text = self.p.tool("Bash", command="npm publish --access public")
+        self.assertEqual(decision, "deny")
+        self.assertIn("smoke test", text)
+
+    def test_reminders_fire_again_after_compaction(self):
+        self.p.tool("Read", file_path="api/users.py")
+        self.p.hook("SessionStart", source="compact")
+        self.assertIn("validate()", self.p.tool("Read", file_path="api/users.py")[1])
+
+    def test_why_on_a_file_lists_what_covers_it(self):
+        out = self.p.once("why", "api/users.py").stdout
+        self.assertIn("validate()", out)
+        self.assertNotIn("changelog", out)
+
+
 if __name__ == "__main__":
     unittest.main()

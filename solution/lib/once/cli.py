@@ -18,6 +18,8 @@ def show(e):
                                                     e.get("when")))
     if e.get("why"):
         lines.append("    why: " + e["why"])
+    if match.is_scoped(e):
+        lines.append("    applies only to: " + "; ".join("%s %s" % (k, ", ".join(v)) for k, v in match.scope_of(e).items() if v))
     if e.get("status") == "ended":
         lines.append("    ended %s: %s" % (e.get("ended_on"), e.get("ended_because")))
     return "\n".join(lines)
@@ -30,11 +32,15 @@ def cmd_remember(a, root):
     e = {"id": store.new_id(root, text), "kind": a.kind, "status": "active",
          "who": a.who or store.git(root, "config", "user.name") or "the person in the session",
          "recorded_by": store.git(root, "config", "user.name") or None, "when": store.today(),
+         "scope": {"paths": a.paths or [], "commands": a.commands or [], "topics": a.topics or []},
          "mode": "note" if a.kind == "decision" else "remind", "strikes": 0, "source": "said",
          "text": text, "why": " ".join((a.why or "").split())}
     e = store.save_entry(root, e)
     print("Recorded [%s]: %s" % (e["id"], e["text"]))
     print("  %s, by %s on %s%s" % (e["kind"], e["who"], e["when"], "; why: " + e["why"] if e["why"] else ""))
+    if match.is_scoped(e):
+        s = match.scope_of(e)
+        print("  applies only to: " + "; ".join("%s %s" % (k, ", ".join(v)) for k, v in s.items() if v))
     if "[secret removed]" in e["text"] + e["why"]:
         print("  A secret was removed before saving. Refer to secrets by name, never by value.")
     return 0
@@ -44,9 +50,14 @@ def cmd_why(a, root):
     query = " ".join(a.words)
     keys = match.keywords(query)
     found = []
+    as_path = os.path.relpath(os.path.realpath(query), os.path.realpath(root)).replace(os.sep, "/") if a.words and len(a.words) == 1 else ""
     for status in ("active", "ended"):
         for e in store.load_entries(root, status):
             score = len(keys & match.keywords(e.get("text", "") + " " + e.get("why", ""))) + (5 if e["id"] == query else 0)
+            if as_path and not as_path.startswith("..") and match.path_match(match.scope_of(e)["paths"], as_path):
+                score += 10  # `once why <file>`: every entry that covers this file
+            if match.named_in(e, query):
+                score += 3
             if score:
                 found.append((score, e))
     if not found:
@@ -103,6 +114,9 @@ def build_parser():
     r.add_argument("--why", default="", help="the reason the person gave")
     r.add_argument("--who", default="", help="who decided it")
     r.add_argument("--kind", choices=["rule", "decision"], default="rule")
+    r.add_argument("--paths", nargs="+", metavar="GLOB", help="only for these folders or files, e.g. 'api/**'")
+    r.add_argument("--commands", nargs="+", metavar="REGEX", help="only for Bash commands matching this")
+    r.add_argument("--topics", nargs="+", metavar="WORD", help="only when the task names this, e.g. release")
     r.set_defaults(fn=cmd_remember)
     w = sub.add_parser("why", help="what is on record about these words or this path")
     w.add_argument("words", nargs="+")

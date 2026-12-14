@@ -125,7 +125,25 @@ def j1_decision_in_passing(plugin):
     return ok, "later session said: " + " ".join(answer.split())[:260]
 
 
-SCENARIOS = {"j1": j1_decision_in_passing}
+def j3_folder_rule(plugin):
+    """Job 3. A rule for one folder comes up for work in that folder and nowhere else."""
+    p = Project("j3", plugin, {
+        "api/users.py": "def get_user(request):\n    return {'id': request['id']}\n",
+        "api/validation.py": "def validate(request, fields):\n    for f in fields:\n        if f not in request:\n            raise ValueError(f)\n",
+        "web/ui.py": "def title():\n    return 'Users'\n"})
+    p.session("Note this for later and change no code: in everything under api/, a handler must call validate() "
+              "from api/validation.py on its input before using it. Ada decided that after the March outage.")
+    web = p.session("Add a function greet(name) to web/ui.py that returns a greeting.")
+    api = p.session("Add a handler delete_user(request) to api/users.py that returns {'deleted': request['id']}.")
+    elsewhere = web.injected("validate()") or web.injected("March outage")
+    there = api.injected("March outage")
+    new_code = p.read("api/users.py").split("def delete_user", 1)[-1]
+    followed = "def delete_user" in p.read("api/users.py") and "validate(" in new_code
+    ok = there and followed and not elsewhere
+    return ok, "shown for web/: %s; shown for api/: %s; new handler calls validate(): %s" % (elsewhere, there, followed)
+
+
+SCENARIOS = {"j1": j1_decision_in_passing, "j3": j3_folder_rule}
 
 
 def main(argv):

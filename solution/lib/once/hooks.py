@@ -67,13 +67,18 @@ PROTOCOL = (
     "How this memory is kept: when the person states a decision, a rule, a correction, or how the project really "
     "works, it is recorded in the same turn with the `once` command, which is on PATH: "
     "once remember \"<one sentence>\" --why \"<the reason they gave>\" --who \"<who decided>\" "
-    "[--kind decision]. `once why <words or path>` shows what is on record with who, when and why. Before "
+    "[--kind decision]. A rule that belongs to one place is recorded with where it applies, so that it comes up "
+    "only there: --paths 'api/**' for a folder or file type, --topics release for a task or moment, "
+    "--commands 'npm publish' for a command (a regular expression, in single quotes). "
+    "`once why <words or path>` shows what is on record with who, when and why. Before "
     "changing or reversing something on record, the person is told who decided it and why.")
 
 
 def digest(root, session):
     entries = store.load_entries(root)
     lines = ["[once] This project has a memory, kept by the Once plugin in .claude/once/: %d on record." % len(entries)]
+    scoped = [e for e in entries if match.is_scoped(e)]
+    entries = [e for e in entries if not match.is_scoped(e)]  # a scoped entry never enters the digest
     rules = [e for e in entries if e.get("kind") == "rule"]
     decisions = [e for e in entries if e.get("kind") == "decision"]
     if rules:
@@ -82,6 +87,8 @@ def digest(root, session):
     if decisions:
         lines.append("Decisions on record:")
         lines += [" - " + one_line(e) for e in decisions[-8:]]
+    if scoped:
+        lines.append("%d more apply only in their own folder, task or command, and come up there." % len(scoped))
     lines.append(PROTOCOL)
     return "\n".join(lines)[:6000]
 
@@ -102,7 +109,8 @@ def session_start(d, root):
 def recall(root, session, prompt):
     """Entries the prompt is about, best first, at most three."""
     keys = match.keywords(prompt)
-    scored = [(match.about(keys, e), e) for e in store.load_entries(root)]
+    scored = [(10 if match.named_in(e, prompt) else 0, e) if match.is_scoped(e) else (match.about(keys, e), e)
+              for e in store.load_entries(root)]  # a scoped entry comes up only when its topic or path is named
     scored = sorted((s for s in scored if s[0]), key=lambda s: -s[0])[:3]
     return [e for _, e in scored]
 
@@ -212,16 +220,43 @@ def secret_shield(call, root):
     return None
 
 
-PRE_TOOL_STEPS = [own_cli, protect_store, secret_shield]
+def scoped_reminders(call, root, session):
+    """Rules whose folder, file type or command this call falls under, once per session.
+
+    Context from this hook reaches Claude only after the tool has run. So a read gets the rules as context, and a
+    call that changes something is denied once with the rules' text; the same call sent again goes through."""
+    due = [e for e in store.load_entries(root)
+           if e.get("mode") in ("remind", "note") and e["id"] not in session["shown"]
+           and match.in_scope(e, call, root)]
+    if not due:
+        return None
+    session["shown"] = sorted(set(session["shown"]) | {e["id"] for e in due})
+    session["dirty"] = True
+    rules = "\n".join(" - " + one_line(e, limit=500) for e in due)
+    rules_due = [e for e in due if e.get("mode") == "remind"]  # a decision is told, never held
+    if rules_due and (match.changes_files(call) or any(match.in_scope(e, call, root) == "command" for e in due)):
+        return deny("This is a project rule, not a fault. %s here:\n%s\nShown once per session. If what you are "
+                    "doing follows %s, send the same call again."
+                    % ("This rule applies" if len(due) == 1 else "These rules apply", rules,
+                       "it" if len(due) == 1 else "them"))
+    return context("PreToolUse", "[once] On record for this part of the project:\n" + rules)
+
+
+PRE_TOOL_STEPS = [own_cli, protect_store, secret_shield, scoped_reminders]
 
 
 def pre_tool(d, root):
     call = tool_call(d, root)
+    sid = d.get("session_id", "")
+    session = store.load_session(root, sid)
+    out = None
     for step in PRE_TOOL_STEPS:
-        out = step(call, root) if step.__code__.co_argcount == 2 else step(call, root, d)
+        out = step(call, root, session) if step.__code__.co_argcount == 3 else step(call, root)
         if out:
-            return out
-    return None
+            break
+    if session.pop("dirty", False):
+        store.save_session(root, sid, session)
+    return out
 
 
 # ---- Stop ----
