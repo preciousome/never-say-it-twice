@@ -239,9 +239,31 @@ class Robustness(unittest.TestCase):
             self.assertEqual((r.returncode, r.stdout), (0, ""), event)
         self.assertIn("Named exports only", p.context("SessionStart", source="startup"))
 
-    def test_the_shim_exits_0_without_python(self):
-        r = subprocess.run(["/bin/sh", os.path.join(REPO, "solution", "hooks", "run.sh"), "SessionStart"],
-                           env={"PATH": "/nonexistent"}, input="{}", capture_output=True, text=True)
+    def shim(self, event, path):
+        return subprocess.run(["/bin/sh", os.path.join(REPO, "solution", "hooks", "run.sh"), event],
+                              env={"PATH": path}, input="{}", capture_output=True, text=True)
+
+    def test_without_python_the_shim_says_so_once_at_session_start_and_never_fails(self):
+        r = self.shim("SessionStart", "/nonexistent")
+        self.assertEqual(r.returncode, 0)
+        out = json.loads(r.stdout)
+        self.assertIn("python3", out["systemMessage"], "the person is told")
+        self.assertIn("Once is off", out["systemMessage"])
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        self.assertIn("Once is off", out["hookSpecificOutput"]["additionalContext"], "and so is Claude")
+        for event in ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionEnd"):
+            r = self.shim(event, "/nonexistent")
+            self.assertEqual((r.returncode, r.stdout), (0, ""), event)
+
+    def test_a_python_that_is_too_old_is_caught_the_same_way(self):
+        fake = tempfile.mkdtemp(prefix="once-oldpy-")
+        with open(os.path.join(fake, "python3"), "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")  # stands in for an interpreter that fails the version check
+        os.chmod(os.path.join(fake, "python3"), 0o755)
+        r = self.shim("SessionStart", fake)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("3.8", json.loads(r.stdout)["systemMessage"])
+        r = self.shim("PreToolUse", fake)
         self.assertEqual((r.returncode, r.stdout), (0, ""))
 
     def test_the_plugin_never_touches_the_projects_own_gitignore(self):

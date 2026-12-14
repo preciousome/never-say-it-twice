@@ -29,7 +29,7 @@ In Claude Code:
 
 Or in one step, as the challenge describes it: `/plugin install once --marketplace preciousome/never-say-it-twice`.
 
-It needs `python3` on PATH, on macOS or Linux. It uses the standard library only and was tested with Python 3.12 on macOS. `git` is optional: without it, "until that branch is merged" becomes a question Claude asks you. If `python3` is missing, the plugin does nothing and the session runs as normal.
+**Requirements:** `python3` on PATH, version 3.8 or newer, on macOS or Linux. It uses the standard library only, with nothing to install. It was tested with Python 3.12 on macOS only; 3.8 is the floor the code is written for, not one I ran. `git` is optional: without it, "until that branch is merged" becomes a question Claude asks you. If `python3` is missing or too old, Once tells you so once when the session starts, then does nothing, and the session runs as normal.
 
 To try it from a clone without installing: `./try-plugin ~/some-project`.
 
