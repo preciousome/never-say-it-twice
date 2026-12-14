@@ -4,7 +4,7 @@ import os
 import sys
 import time
 
-from . import audit, hooks, match, store, until
+from . import audit, clean, hooks, match, store, until
 
 
 def fail(message):
@@ -31,13 +31,51 @@ def cmd_remember(a, root):
     text = " ".join(a.text.split())
     if not text:
         return fail("give the rule or decision as one sentence")
+    scope = {"paths": a.paths or [], "commands": a.commands or [], "topics": a.topics or []}
+    replaced = [store.find_entry(root, r) for r in a.replaces or [] if ":" not in r]
+    if None in replaced:
+        return fail("--replaces names an id that is not on record")
+    found = clean.clashes(root, text, scope, skip_ids=[r["id"] for r in replaced])
+    found = [f for f in found if f[0] not in (a.replaces or [])]
+    if found and not a.distinct and not a.replaces:
+        print("Not recorded yet: this is about the same subject as something already written.")
+        for label, shown, subject in found:
+            print("  %-14s %s   <- %s" % ("[%s]" % label if ":" not in label else label, shown, subject))
+        print("If the new sentence changes or repeats one of these, run the same command again with "
+              "--replaces <id or file:line>: the old one is ended and its line is replaced in place, not added to. "
+              "If it is a different matter, run it again with --distinct.")
+        return 1
     e = {"id": store.new_id(root, text), "kind": a.kind, "status": "active",
          "who": a.who or store.git(root, "config", "user.name") or "the person in the session",
          "recorded_by": store.git(root, "config", "user.name") or None, "when": store.today(),
-         "scope": {"paths": a.paths or [], "commands": a.commands or [], "topics": a.topics or []},
+         "scope": scope,
          "until": until.parse(a.until, root) if a.until else None,
          "mode": "note" if a.kind == "decision" else "remind", "strikes": 0, "source": "said",
          "text": text, "why": " ".join((a.why or "").split())}
+    # Where the rule lives. Only a standing rule for the whole project gets a line in CLAUDE.md; anything that is
+    # temporary, scoped or a decision stays out of instruction files, and the hooks bring it up.
+    standing = a.kind == "rule" and not a.until and not match.is_scoped(e)
+    old_file = old_line = None
+    for r in a.replaces or []:
+        if ":" in r:
+            if clean.line_at(root, r) is None:
+                return fail("--replaces %s: there is no such line" % r)
+            old_file, old_line = r.rpartition(":")[0], clean.line_at(root, r)
+    for r in replaced:
+        home = r.get("home") or {}
+        if home.get("state") == "applied" and not old_line:
+            old_file, old_line = home.get("file"), home.get("text")
+        store.end_entry(root, r, "replaced by [%s]" % e["id"])
+        r["announced"] = True
+        store.save_entry(root, r)
+    if replaced:
+        e["replaces"] = [r["id"] for r in replaced]
+    if old_line is not None:
+        e["home"] = {"file": old_file, "old": old_line, "text": "- " + text if standing else None, "state": "pending"}
+    elif standing:
+        target = "CLAUDE.md"
+        e["home"] = {"file": target, "text": "- " + text, "state": "pending",
+                     "create": not os.path.exists(os.path.join(root, target))}
     e = store.save_entry(root, e)
     print("Recorded [%s]: %s" % (e["id"], e["text"]))
     print("  %s, by %s on %s%s" % (e["kind"], e["who"], e["when"], "; why: " + e["why"] if e["why"] else ""))
@@ -47,6 +85,10 @@ def cmd_remember(a, root):
     if e.get("until"):
         print("  applies %s%s" % (until.describe(e["until"]), "" if e["until"]["type"] != "manual" else
                                   " (this cannot be checked by script; `once retire %s` ends it)" % e["id"]))
+    for r in replaced:
+        print("  ended [%s]: %s" % (r["id"], r["text"]))
+    if clean.proposal(e):
+        print(clean.proposal(e))
     if "[secret removed]" in e["text"] + e["why"]:
         print("  A secret was removed before saving. Refer to secrets by name, never by value.")
     return 0
@@ -118,6 +160,35 @@ def cmd_audit(a, root):
     return 0
 
 
+def cmd_decline(a, root):
+    e = store.find_entry(root, a.id)
+    if not e or (e.get("home") or {}).get("state") != "pending":
+        return fail("no proposed edit is waiting for id %s" % a.id)
+    e["home"]["state"] = "declined"
+    store.save_entry(root, e)
+    print("Noted: the edit for [%s] was turned down. The rule still applies; Once brings it up itself, and the "
+          "edit is not proposed again." % e["id"])
+    return 0
+
+
+def cmd_lint(a, root):
+    problems = clean.sync(root) + clean.lint(root)
+    for problem in problems:
+        print(problem)
+    if not problems:
+        print("The instruction files are clean: no duplicates, no two lines on one subject, none too long.")
+    return 0
+
+
+def cmd_review(a, root):
+    cmd_audit(a, root)
+    cmd_lint(a, root)
+    for e in store.load_entries(root):
+        if clean.proposal(e):
+            print(clean.proposal(e))
+    return 0
+
+
 def cmd_skip(a, root):
     shared = store.load_shared(root)
     shared["skip_at"] = time.time()
@@ -150,6 +221,8 @@ def build_parser():
     r.add_argument("--paths", nargs="+", metavar="GLOB", help="only for these folders or files, e.g. 'api/**'")
     r.add_argument("--commands", nargs="+", metavar="REGEX", help="only for Bash commands matching this")
     r.add_argument("--topics", nargs="+", metavar="WORD", help="only when the task names this, e.g. release")
+    r.add_argument("--replaces", nargs="+", metavar="ID_OR_FILE:LINE", help="what this changes or repeats")
+    r.add_argument("--distinct", action="store_true", help="it is a different matter from what was found")
     r.add_argument("--until", metavar="CONDITION", help="date:YYYY-MM-DD | merged:<branch> | tag:<name> | "
                    "exists:<path> | gone:<path> | manual:<what has to happen>")
     r.set_defaults(fn=cmd_remember)
@@ -167,6 +240,11 @@ def build_parser():
     t.add_argument("--because", default="")
     t.set_defaults(fn=cmd_retire)
     sub.add_parser("audit", help="end what is over; list stale references").set_defaults(fn=cmd_audit)
+    dc = sub.add_parser("decline", help="the person turned a proposed instruction-file edit down")
+    dc.add_argument("id")
+    dc.set_defaults(fn=cmd_decline)
+    sub.add_parser("lint", help="duplicates, clashes and length in the instruction files").set_defaults(fn=cmd_lint)
+    sub.add_parser("review", help="everything that needs a decision").set_defaults(fn=cmd_review)
     sub.add_parser("skip", help="the last message held nothing to record").set_defaults(fn=cmd_skip)
     sub.add_parser("doctor", help="check the plugin's setup in this project").set_defaults(fn=cmd_doctor)
     h = sub.add_parser("hook", help="internal: run one hook event")

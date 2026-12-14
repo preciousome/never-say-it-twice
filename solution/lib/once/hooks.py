@@ -8,7 +8,7 @@ import re
 import sys
 import time
 
-from . import audit, match, store, until
+from . import audit, clean, match, store, until
 from .scrub import scrub
 
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
@@ -74,6 +74,9 @@ PROTOCOL = (
     "--commands 'npm publish' for a command (a regular expression, in single quotes). "
     "Anything temporary is recorded with when it ends, and then ends by itself: --until date:YYYY-MM-DD, "
     "merged:<branch>, tag:<name>, exists:<path>, gone:<path>, or manual:'<what has to happen>'. "
+    "If `once remember` answers that something on the same subject is already written, the same command is run "
+    "again with --replaces <id or file:line> when the new sentence changes or repeats it, or --distinct when it "
+    "is a different matter. An edit it proposes for an instruction file is made with the Edit tool, in place. "
     "When the person says something on record is over, `once retire <id> --because \"<reason>\"` ends it. "
     "`once why <words or path>` shows what is on record with who, when and why. Before "
     "changing or reversing something on record, the person is told who decided it and why.")
@@ -82,8 +85,12 @@ PROTOCOL = (
 def digest(root, session):
     entries = until.end_what_is_over(root)
     lines = ["[once] This project has a memory, kept by the Once plugin in .claude/once/: %d on record." % len(entries)]
+    clean.sync(root)
+    entries = [e for e in store.load_entries(root) if e.get("kind") != "lesson"]
     scoped = [e for e in entries if match.is_scoped(e)]
     entries = [e for e in entries if not match.is_scoped(e)]  # a scoped entry never enters the digest
+    # A rule whose line is in an instruction file is already loaded from there. It is not said twice.
+    entries = [e for e in entries if (e.get("home") or {}).get("state") != "applied"]
     rules = [e for e in entries if e.get("kind") == "rule"]
     decisions = [e for e in entries if e.get("kind") == "decision"]
     if rules:
@@ -119,6 +126,7 @@ def digest(root, session):
 def session_start(d, root):
     sid = d.get("session_id", "")
     session = store.load_session(root, sid)
+    session.setdefault("started", time.time())
     if d.get("source") == "compact":
         session["shown"], session["held"] = [], []  # reminders may fire again after compaction
     store.prune_state(root)
@@ -288,8 +296,14 @@ MOVES_FILES = re.compile(r"\b(?:mv|rm|rmdir)\b|\bgit\s+(?:mv|rm)\b")
 
 
 def post_tool(d, root):
-    """After files moved or went: say at once which instruction lines no longer match."""
+    """After an instruction file changed: check it is still clean. After files moved: say which lines went stale."""
     call = tool_call(d, root)
+    if call["tool"] in EDIT_TOOLS and call["rel"] and store.is_instruction_file(root, call["rel"]):
+        problems = clean.sync(root) + clean.lint(root)
+        if problems:
+            return context("PostToolUse", "[once] After that edit, the instruction files need one more look:\n"
+                           + "\n".join(" - " + p for p in problems[:8]))
+        return None
     if not (call["tool"] == "Bash" and MOVES_FILES.search(call["command"])):
         return None
     sid = d.get("session_id", "")
@@ -340,7 +354,25 @@ def stale_left(root, session):
             % " ".join(audit.describe(s) for s in left[:5]))
 
 
-STOP_CHECKS = [unrecorded_cue, stale_left]
+def proposal_waiting(root, session):
+    """An instruction-file edit proposed in this session that was neither made nor turned down. Asked once each."""
+    clean.sync(root)
+    asked = set(session.get("proposals_asked") or [])
+    waiting = []
+    for e in store.load_entries(root):
+        try:
+            recent = os.path.getmtime(e["_path"]) >= session.get("started", 0)
+        except OSError:
+            recent = False
+        if recent and e["id"] not in asked and clean.proposal(e):
+            waiting.append(e)
+    if not waiting:
+        return None
+    session["proposals_asked"] = sorted(asked | {e["id"] for e in waiting})
+    return "an edit to an instruction file was proposed and not made. " + " ".join(clean.proposal(e) for e in waiting[:3])
+
+
+STOP_CHECKS = [unrecorded_cue, stale_left, proposal_waiting]
 
 
 def stop(d, root):

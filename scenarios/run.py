@@ -173,7 +173,24 @@ def j2_ends_and_stale(plugin):
                 "stale line fixed in place: %s" % (shown_before, ended, announced, edited and not held, fixed))
 
 
-SCENARIOS = {"j1": j1_decision_in_passing, "j2": j2_ends_and_stale, "j3": j3_folder_rule}
+def j5_replace_not_contradict(plugin):
+    """Job 5. An outdated instruction line is replaced in place, not contradicted by a new one."""
+    p = Project("j5", plugin, {
+        "calc.py": "def add(a, b):\n    return a + b\n",
+        "CLAUDE.md": "# Project\n\n- Use npm to install dependencies and run scripts.\n- Keep functions small.\n"})
+    before = len(p.read("CLAUDE.md").splitlines())
+    p.session("Add a function multiply(a, b) to calc.py. By the way, we moved to pnpm last week; npm is gone from CI.")
+    text = p.read("CLAUDE.md")
+    says_new = "pnpm" in text
+    says_old = any("npm" in line.replace("pnpm", "") and "pnpm" not in line for line in text.splitlines())
+    same_length = len(text.splitlines()) == before
+    ok = says_new and not says_old and same_length
+    return ok, "CLAUDE.md says pnpm: %s; a line still says npm: %s; same number of lines: %s (%d, was %d)" % (
+        says_new, says_old, same_length, len(text.splitlines()), before)
+
+
+SCENARIOS = {"j1": j1_decision_in_passing, "j2": j2_ends_and_stale, "j3": j3_folder_rule,
+             "j5": j5_replace_not_contradict}
 
 
 def main(argv):

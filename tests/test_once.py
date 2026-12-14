@@ -133,7 +133,7 @@ class Job1Remember(unittest.TestCase):
 
     def test_no_nudge_once_it_is_recorded_or_skipped(self):
         self.p.hook("UserPromptSubmit", prompt="From now on, named exports only.")
-        self.p.once("remember", "Named exports only")
+        self.p.once("remember", "Named exports only", "--kind", "decision")
         self.assertEqual(self.p.context("Stop"), "")
         self.p.hook("UserPromptSubmit", prompt="From now on I will be quiet, ignore me.")
         self.p.once("skip")
@@ -290,7 +290,7 @@ class Job3Scope(unittest.TestCase):
                                      new_string="b")[0], "deny", "a new session is reminded again")
 
     def test_several_rules_for_one_call_come_in_one_deny(self):
-        self.p.once("remember", "Handlers return JSON, never HTML", "--paths", "api/")
+        self.p.once("remember", "Handlers return JSON, never HTML", "--paths", "api/", "--distinct")
         decision, text = self.p.tool("Write", file_path="api/orders.py", content="x")
         self.assertEqual(decision, "deny")
         self.assertIn("validate()", text)
@@ -452,6 +452,98 @@ class Job2Stale(unittest.TestCase):
         text = out["hookSpecificOutput"]["additionalContext"]
         self.assertIn("`scripts/build.sh`, which is gone; it is `build.sh` now", text)
         self.assertEqual(self.p.hook("PostToolUse", tool_name="Bash", tool_input={"command": "mv a b"})[0], None)
+
+
+class Job5Clean(unittest.TestCase):
+    def setUp(self):
+        self.p = Project()
+        self.p.write("CLAUDE.md", "# Project\n\n- Use npm to install dependencies and run scripts.\n- Keep functions small.\n")
+        self.p.commit("start")
+
+    def test_a_sentence_on_the_same_subject_is_stopped_even_with_no_shared_words(self):
+        r = self.p.once("remember", "We moved to pnpm", "--why", "CI dropped the other one")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("CLAUDE.md:3", r.stdout)
+        self.assertIn("package manager", r.stdout)
+        self.assertIn("--replaces", r.stdout)
+        self.assertEqual(self.p.entries(), [])
+
+    def test_replacing_a_line_proposes_an_edit_in_place_and_tracks_it(self):
+        r = self.p.once("remember", "Use pnpm to install dependencies and run scripts", "--why", "CI moved",
+                        "--replaces", "CLAUDE.md:3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("replace the line", r.stdout)
+        self.assertIn("- Use npm to install dependencies and run scripts.", r.stdout)
+        self.assertIn("- Use pnpm to install dependencies and run scripts", r.stdout)
+        self.assertEqual(self.p.read("CLAUDE.md").count("npm"), 1, "the plugin itself never edits the file")
+        # until the edit is made the rule is delivered by the digest; once made it is not said twice
+        self.assertIn("pnpm", self.p.context("SessionStart", source="startup"))
+        self.p.write("CLAUDE.md", self.p.read("CLAUDE.md").replace("- Use npm to", "- Use pnpm to"))
+        out, _ = self.p.hook("PostToolUse", tool_name="Edit", tool_input={"file_path": os.path.join(self.p.dir, "CLAUDE.md")})
+        self.assertEqual(out, None)
+        self.assertNotIn("pnpm", self.p.context("SessionStart", session="s2", source="startup"))
+        self.assertIn('"applied"', self.p.read(".claude/once/active/" + self.p.entries()[0]))
+
+    def test_adding_the_new_line_next_to_the_old_one_is_caught_right_after_the_edit(self):
+        self.p.once("remember", "Use pnpm to install dependencies and run scripts", "--replaces", "CLAUDE.md:3")
+        self.p.write("CLAUDE.md", self.p.read("CLAUDE.md") + "- Use pnpm to install dependencies and run scripts\n")
+        out, _ = self.p.hook("PostToolUse", tool_name="Edit", tool_input={"file_path": os.path.join(self.p.dir, "CLAUDE.md")})
+        text = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("still there next to its replacement", text)
+
+    def test_the_same_rule_in_other_words_is_stopped_and_distinct_lets_a_different_one_in(self):
+        self.assertEqual(self.p.once("remember", "Named exports only", "--why", "tree shaking").returncode, 0)
+        r = self.p.once("remember", "Always use named exports, never default exports")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(len(self.p.entries()), 1)
+        r = self.p.once("remember", "Use pnpm workspaces for the monorepo", "--distinct")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.p.entries()), 2)
+
+    def test_replacing_an_entry_ends_it(self):
+        first = self.p.once("remember", "Use Redis for the job queue", "--kind", "decision").stdout.split("[")[1].split("]")[0]
+        r = self.p.once("remember", "Use Postgres for the job queue", "--kind", "decision", "--why",
+                        "Redis dropped jobs", "--replaces", first)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.p.entries()), 1)
+        self.assertEqual(len(self.p.entries("ended")), 1)
+        self.assertNotIn("Use Redis", self.p.context("SessionStart", source="startup"))
+
+    def test_a_new_standing_rule_is_proposed_as_one_line_and_a_temporary_one_never_is(self):
+        r = self.p.once("remember", "Write commit subjects in the imperative")
+        self.assertIn("add this one line to CLAUDE.md", r.stdout)
+        for extra in (["--until", "date:2027-01-01"], ["--paths", "docs/**"], ["--kind", "decision"]):
+            r = self.p.once("remember", "Freeze the docs wording %s" % extra[1], "--distinct", *extra)
+            self.assertNotIn("Proposed edit", r.stdout, extra)
+
+    def test_a_proposal_left_waiting_is_asked_about_once_and_never_after_it_is_declined(self):
+        self.p.hook("SessionStart", source="startup")
+        self.p.hook("UserPromptSubmit", prompt="From now on write commit subjects in the imperative.")
+        ident = self.p.once("remember", "Write commit subjects in the imperative").stdout.split("[")[1].split("]")[0]
+        self.assertIn("was proposed and not made", self.p.context("Stop"))
+        self.p.hook("UserPromptSubmit", prompt="ok")
+        self.assertEqual(self.p.context("Stop"), "")
+        self.assertEqual(self.p.once("decline", ident).returncode, 0)
+        self.assertNotIn("Proposed edit", self.p.once("review").stdout)
+        self.assertIn("imperative", self.p.context("SessionStart", session="s2", source="startup"),
+                      "a declined rule still applies, through the digest")
+
+    def test_lint_finds_duplicates_clashes_and_overlong_files(self):
+        self.p.write("CLAUDE.md", "# Project\n\n- Use npm to install dependencies.\n- Install dependencies with pnpm only.\n"
+                                  "- Keep functions small.\n- Functions are kept small.\n" + "- filler line number %d here\n" * 0)
+        out = self.p.once("lint").stdout
+        self.assertIn("both about the JavaScript package manager and name different ones", out)
+        self.assertIn("say the same thing", out)
+        self.p.write("CLAUDE.md", "".join("- Rule number %d is about topic%d.\n" % (i, i) for i in range(230)))
+        self.assertIn("230 lines", self.p.once("lint").stdout)
+
+    def test_removing_a_rules_line_by_hand_ends_the_rule(self):
+        self.p.once("remember", "Write commit subjects in the imperative")
+        self.p.write("CLAUDE.md", self.p.read("CLAUDE.md") + "- Write commit subjects in the imperative\n")
+        self.p.hook("SessionStart", source="startup")
+        self.p.write("CLAUDE.md", "# Project\n")
+        self.p.hook("SessionStart", session="s2", source="startup")
+        self.assertEqual(self.p.entries(), [])
 
 
 if __name__ == "__main__":

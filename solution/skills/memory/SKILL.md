@@ -41,6 +41,19 @@ once remember "<one sentence, in the person's meaning>" --why "<the reason they 
 
 If the message held nothing to record, `once skip` says so.
 
+## When it is already written
+
+`once remember` stops if something on the same subject is already on record or in an instruction file, and lists what it found. You decide, because you can read the meaning:
+
+- It changes or repeats one of them: run the same command again with `--replaces <id or file:line>`. The old entry is ended and its line is replaced in place. Never add a second line that contradicts the first.
+- It is a different matter: run it again with `--distinct`.
+
+## Instruction files
+
+Only a standing rule for the whole project gets a line in `CLAUDE.md`, one line. `once remember` prints the exact edit; make it with the Edit tool, in place, so the person sees and accepts the change. If they turn it down, `once decline <id>`: the rule still applies, and the edit is not proposed again.
+
+Anything temporary, anything for one folder or task, and every decision stays out of instruction files. Once brings those up itself, at the moment they apply.
+
 ## How to look things up
 
 - `once why <words or a path>` shows what is on record, with who, when and why.
