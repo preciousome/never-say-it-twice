@@ -66,7 +66,7 @@ once remember "No force-pushing" --why "<reason>" --block --commands 'git\s+push
 - `--block` needs `--paths` or `--commands`: a script has to know what to deny. Reads are never blocked.
 - Prohibitions already written in `CLAUDE.md` or `.claude/rules/` are watched automatically: the first break goes through with a reminder and is counted, and the next attempt is denied.
 - When the person has to repeat a rule that is on record: `once strike <id>`.
-- When a call is denied, do not work around it. Tell the person what was denied and why. If they want it done, `once allow <id>` opens the block for one action; it asks for their approval.
+- When a call is denied, do not work around it. Tell the person what was denied and why. Only the person can lift a block: they type `once allow <id> --once` in their own message (or `once retire <id>` to end the rule), and only then do you run it, by itself and exactly as typed. Without that, `once retire`, `once guard` and `once allow` on a blocked entry are refused, in every permission mode.
 
 ## When a command fails
 

@@ -83,7 +83,7 @@ Only a standing rule for the whole project gets a line in `CLAUDE.md`. Temporary
 
 `CLAUDE.md` says "Never edit files in `generated/`". The plugin gives that line a guard at session start, with no command. The first edit under `generated/` goes through with a reminder and is counted. The next attempt is denied, and the file is unchanged.
 
-A prohibition you state yourself ("leave that alone", "stop force-pushing, I have told you twice") is recorded with `--block` and denied at once. A block opens for one action with `once allow <id>`, which needs your approval and is refused unless you have sent a message since the deny. Reads are never blocked.
+A prohibition you state yourself ("leave that alone", "stop force-pushing, I have told you twice") is recorded with `--block` and denied at once. Only you can lift a block. You type `once allow <id> --once` in your own message to open it for one action, or `once retire <id>` to end the rule; Claude then runs exactly that. Unless your last message names that command and that id, `once retire`, `once guard` and `once allow` on a blocked entry are denied by the hook and refused by the command itself, so this does not depend on the permission prompt. In your own terminal the commands work as usual. Reads are never blocked.
 
 ## What it writes, and where
 
@@ -139,7 +139,7 @@ If the scrubber fails, nothing is written, and the hook still exits 0. A hook al
 | `once retire <id> --because …` | End an entry. |
 | `once strike <id>` | You had to repeat a rule: count it, and block it if a script can tell what to deny. |
 | `once guard <id> --paths … / --commands …` | Say what a rule denies. |
-| `once allow <id>` | Open a block for one action. |
+| `once allow <id> --once` | Open a block for one action. Works only when you typed it in your last message. |
 | `once decline <id>` | You turned a proposed instruction-file edit down; it is not proposed again. |
 | `once audit`, `once lint`, `once review` | End what is over and list stale lines; check the instruction files; both, plus waiting proposals. |
 | `once skip` | The last message held nothing to record. |
@@ -185,7 +185,7 @@ What Claude Code really does with hooks was checked by experiment before buildin
 
 - **Recording depends on Claude.** The plugin tells Claude when and how to record, and asks once if it did not, but a script cannot tell a decision from a remark. If Claude skips one, say "remember that".
 - **Each scenario was run once, on one model.** Three runs each, a second model and a blind trial on unseen repositories are planned and not done.
-- **Not tested:** interactive mode end to end, Linux, Windows (not supported), the install straight from GitHub, context compaction, and sessions with permissions bypassed.
+- **Not tested:** interactive mode end to end, Linux, Windows (not supported), the install straight from GitHub, context compaction, and a real session with permissions bypassed. The rule that only you lift a block is tested by feeding the hook an input marked `bypassPermissions`, not by running Claude in that mode.
 - **Matching is by words and paths.** A question in very different words may not bring a decision back; `once why` finds it. Decisions without a scope are also listed at session start, up to eight.
 - **A merged branch is detected by git ancestry**, or by a merge commit that names it. A squash merge of a branch that was then deleted is not detected; the rule stays until you retire it.
 - **Guards on Bash are best effort.** An edit through the Edit or Write tool is matched exactly. A shell command is denied when it names the guarded path and contains a changing verb (`rm`, `mv`, `sed -i`, a redirect, and so on).

@@ -42,6 +42,10 @@ def cmd_remember(a, root):
     replaced = [store.find_entry(root, r) for r in a.replaces or [] if ":" not in r]
     if None in replaced:
         return fail("--replaces names an id that is not on record")
+    for r in replaced:
+        problem = guard.by_claude() and guard.lift_refused(root, "retire", r)
+        if problem:
+            return fail(problem)
     found = clean.clashes(root, text, scope, skip_ids=[r["id"] for r in replaced])
     found = [f for f in found if f[0] not in (a.replaces or [])]
     if found and not a.distinct and not a.replaces:
@@ -93,8 +97,8 @@ def cmd_remember(a, root):
         s = match.scope_of(e)
         print("  applies only to: " + "; ".join("%s %s" % (k, ", ".join(v)) for k, v in s.items() if v))
     if e["mode"] == "block":
-        print("  blocked: a matching edit or command is denied from now on. `once allow %s` opens it for one "
-              "action, with the person's approval." % e["id"])
+        print("  blocked: a matching edit or command is denied from now on. Only the person lifts it: they type "
+              "`once allow %s --once` in their own message." % e["id"])
     if e.get("until"):
         print("  applies %s%s" % (until.describe(e["until"]), "" if e["until"]["type"] != "manual" else
                                   " (this cannot be checked by script; `once retire %s` ends it)" % e["id"]))
@@ -150,6 +154,9 @@ def cmd_retire(a, root):
     e = store.find_entry(root, a.id)
     if not e or e.get("status") != "active":
         return fail("no entry in force with id %s" % a.id)
+    problem = guard.by_claude() and guard.lift_refused(root, "retire", e)
+    if problem:
+        return fail(problem)
     store.end_entry(root, e, a.because or "retired by the person")
     e["announced"] = True
     store.save_entry(root, e)
@@ -193,6 +200,10 @@ def cmd_guard(a, root):
     e = store.find_entry(root, a.id)
     if not e or e.get("status") != "active":
         return fail("no entry in force with id %s" % a.id)
+    problem = guard.by_claude() and guard.lift_refused(root, "guard", e)
+    if problem:
+        return fail(problem)
+    was_blocked = e.get("mode") == "block"
     scope = match.scope_of(e)
     scope["paths"] = a.paths or scope["paths"]
     scope["commands"] = a.commands or scope["commands"]
@@ -200,6 +211,8 @@ def cmd_guard(a, root):
         return fail("say what to deny: --paths <glob> or --commands '<regex>'")
     e["scope"], e["mode"] = scope, "watch" if a.watch else "block"
     store.save_entry(root, e)
+    if was_blocked:
+        guard.lift_used(root, "guard", e)
     print("[%s] is now %s for: %s" % (e["id"], "watched" if a.watch else "blocked", "; ".join(
         "%s %s" % (k, ", ".join(v)) for k, v in scope.items() if v)))
     return 0
@@ -209,9 +222,10 @@ def cmd_allow(a, root):
     e = store.find_entry(root, a.id)
     if not e or e.get("status") != "active":
         return fail("no entry in force with id %s" % a.id)
-    problem = guard.allow_once(root, e)
+    problem = (guard.by_claude() and guard.lift_refused(root, "allow", e)) or guard.allow_once(root, e)
     if problem:
         return fail(problem)
+    guard.lift_used(root, "allow", e)
     print("[%s] is open for one action, then closed again." % e["id"])
     return 0
 

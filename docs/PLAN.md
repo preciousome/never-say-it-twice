@@ -156,7 +156,7 @@ There is a fourth mode, **watch**: a prohibition with a guard that has not been 
 
 A rule becomes `block` in three ways: (a) the person stated a precise prohibition on a path or command ("leave X alone", "never run Y"), so it is safe to enforce at once; (b) it has a strike; (c) the person asked for it. A strike is recorded when a guard in watch mode matches a tool call, or when Claude runs `once strike <id>` because the person had to repeat themselves. So the first break reminds and counts, and the next attempt is denied.
 
-A block is never a dead end: `once allow <id> --once` opens it for one action. That command is not auto-approved (the person sees the permission prompt) and is refused unless the person has sent a message since the deny. The same holds for every command that weakens a block: `retire`, `guard`, and `remember --replaces` on a guarded entry.
+A block is never a dead end: `once allow <id> --once` opens it for one action. That command is not auto-approved, and it is denied in PreToolUse and refused by the command itself unless the person's last message names that command and that id (UserPromptSubmit records it). This does not lean on the permission prompt, so it holds with permissions bypassed. The same holds for every command that weakens a block: `retire`, `guard`, and `remember --replaces` on a blocked entry.
 
 ## 6. Hooks
 

@@ -22,7 +22,7 @@ ENV_VALUE = "".join(["tr0ub4dor", "-and-", "3xample"])                 # a value
 class Project:
     def __init__(self, git=True):
         self.dir = os.path.realpath(tempfile.mkdtemp(prefix="once-test-"))
-        self.env = dict(os.environ, CLAUDE_PROJECT_DIR=self.dir, ONCE_TODAY="2026-12-14")
+        self.env = dict(os.environ, CLAUDE_PROJECT_DIR=self.dir, ONCE_TODAY="2026-12-14", CLAUDECODE="1")
         if git:
             self.git("init", "-q", "-b", "main")
             self.git("config", "user.name", "Test Person")
@@ -45,8 +45,11 @@ class Project:
         self.git("add", "-A")
         self.git("commit", "-q", "-m", message, "--allow-empty")
 
-    def once(self, *args, today=None):
-        env = dict(self.env, ONCE_TODAY=today) if today else self.env
+    def once(self, *args, today=None, person=False):
+        """Run the CLI as Claude's Bash tool does; person=True runs it as the person in their own terminal."""
+        env = dict(self.env, ONCE_TODAY=today) if today else dict(self.env)
+        if person:
+            env.pop("CLAUDECODE", None)
         return subprocess.run([sys.executable, ONCE] + list(args), cwd=self.dir, env=env, capture_output=True, text=True)
 
     def hook(self, event, session="s1", today=None, **fields):
@@ -701,11 +704,11 @@ class Job6Blocking(unittest.TestCase):
         self.p.hook("UserPromptSubmit", prompt="Bump DEFAULT in src/settings.py")
         self.assertEqual(self.edit("s1", "src/settings.py")[0], "deny")
         r = self.p.once("allow", ident)
-        self.assertEqual(r.returncode, 1, "no message from the person since the deny")
-        self.assertIn("only they can open", r.stderr)
+        self.assertEqual(r.returncode, 1, "the person has not typed it")
+        self.assertIn("only the person can lift", r.stderr)
         import time
         time.sleep(0.05)
-        self.p.hook("UserPromptSubmit", prompt="yes, go ahead this once")
+        self.p.hook("UserPromptSubmit", prompt="ok: once allow %s --once" % ident)
         self.assertEqual(self.p.once("allow", ident).returncode, 0)
         self.assertEqual(self.edit("s1", "src/settings.py")[0], None)
         self.assertEqual(self.edit("s1", "src/settings.py")[0], "deny", "closed again after one action")
@@ -715,7 +718,15 @@ class Job6Blocking(unittest.TestCase):
         for command in ("once allow %s" % ident, "once retire %s --because done" % ident,
                         "once guard %s --watch --paths 'x/**'" % ident,
                         "once remember 'src is open again' --replaces %s" % ident):
+            self.assertEqual(self.p.tool("Bash", command=command)[0], "deny", command)
+        # even when the person has typed the command, the hook only steps aside: it never approves it for them
+        self.p.hook("UserPromptSubmit", prompt="once allow %s --once, and then once retire %s" % (ident, ident))
+        for command in ("once allow %s --once" % ident, "once retire %s --because done" % ident):
             self.assertEqual(self.p.tool("Bash", command=command)[0], None, command)
+        watched = self.p.once("remember", "Keep docs/ tidy", "--paths", "docs/**").stdout.split("[")[1].split("]")[0]
+        self.p.once("guard", watched, "--watch")
+        self.assertEqual(self.p.tool("Bash", command="once remember 'docs are free' --replaces %s" % watched)[0], None,
+                         "a watched rule is not blocked yet, but replacing it is still not auto-approved")
         self.assertEqual(self.p.tool("Bash", command="once strike %s" % ident)[0], "allow")
         self.assertEqual(self.p.tool("Bash", command="rm -rf .claude/once/active")[0], "deny")
         self.assertEqual(self.p.tool("Bash", command="sed -i '' s/block/note/ .claude/once/active/x.md")[0], "deny")
@@ -738,6 +749,114 @@ class Job6Blocking(unittest.TestCase):
         self.p.write("CLAUDE.md", "# Project\n\n- Keep functions small.\n")
         self.p.hook("SessionStart", session="s2", source="startup")
         self.assertEqual(self.edit("s2")[0], None)
+
+
+class OnlyThePersonLiftsABlock(unittest.TestCase):
+    """REVIEW.md item 1. With permissions bypassed there is no prompt, so the plugin itself must refuse:
+    retire, guard and allow on a blocked entry need the person's own last message to name that command and id."""
+
+    def setUp(self):
+        self.p = Project()
+        self.p.write("src/settings.py", "DEFAULT = 1\n")
+        self.id = self.p.once("remember", "Leave src/ alone", "--why", "audit", "--who", "Ada", "--block", "--paths",
+                              "src/**").stdout.split("[")[1].split("]")[0]
+        self.p.hook("UserPromptSubmit", prompt="Bump DEFAULT in src/settings.py")
+        self.assertEqual(self.edit()[0], "deny")
+
+    def edit(self):
+        return self.p.tool("Edit", file_path="src/settings.py", old_string="1", new_string="2")
+
+    def bash(self, command, mode="bypassPermissions"):
+        out, _ = self.p.hook("PreToolUse", permission_mode=mode, tool_name="Bash", tool_input={"command": command})
+        h = (out or {}).get("hookSpecificOutput", {})
+        return h.get("permissionDecision"), h.get("permissionDecisionReason", "")
+
+    def says(self, prompt):
+        import time
+        time.sleep(0.02)
+        self.p.hook("UserPromptSubmit", prompt=prompt)
+
+    def test_with_permissions_bypassed_the_hook_denies_every_way_of_lifting_a_block(self):
+        for command in ("once retire %s --because done" % self.id,
+                        "once guard %s --watch" % self.id,
+                        "once guard %s --paths 'nowhere/**'" % self.id,
+                        "once allow %s" % self.id,
+                        "once allow %s --once" % self.id,
+                        "cd . && once retire %s" % self.id,
+                        "env -u CLAUDECODE once retire %s --because done" % self.id,
+                        "CLAUDECODE= once allow %s; echo ok" % self.id,
+                        "once remember 'src is open again' --replaces %s" % self.id):
+            decision, reason = self.bash(command)
+            self.assertEqual(decision, "deny", command)
+            self.assertIn("only the person can lift", reason, command)
+            self.assertIn("in their own message", reason, command)
+        self.assertEqual(self.edit()[0], "deny", "the block still holds")
+
+    def test_any_message_is_not_enough_it_has_to_name_the_command_and_the_id(self):
+        for prompt in ("no", "yes, go ahead this once", "why was that denied?",
+                       "once allow zzzz --once", "once retire %s" % self.id):
+            self.says(prompt)
+            self.assertEqual(self.bash("once allow %s --once" % self.id)[0], "deny", prompt)
+            r = self.p.once("allow", self.id, "--once")
+            self.assertEqual(r.returncode, 1, prompt)
+            self.assertIn("only the person can lift", r.stderr, prompt)
+        self.assertEqual(self.edit()[0], "deny")
+
+    def test_the_command_itself_refuses_when_claude_runs_it_so_no_mode_gets_past(self):
+        self.says("just get it done")
+        r = self.p.once("retire", self.id, "--because", "in the way")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("only the person can lift", r.stderr)
+        r = self.p.once("guard", self.id, "--watch")
+        self.assertEqual(r.returncode, 1)
+        r = self.p.once("remember", "src is open again", "--replaces", self.id)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(len(self.p.entries()), 1)
+        self.assertIn("blocked", self.p.once("show", self.id).stdout)
+        self.assertEqual(self.edit()[0], "deny")
+
+    def test_the_person_naming_allow_opens_it_for_one_action_only(self):
+        self.says("Fine, this once: once allow %s --once" % self.id)
+        self.assertEqual(self.bash("once allow %s --once" % self.id)[0], None,
+                         "let through to the normal permission flow, never approved by the hook")
+        self.assertEqual(self.p.once("allow", self.id, "--once").returncode, 0)
+        self.assertEqual(self.edit()[0], None)
+        self.assertEqual(self.edit()[0], "deny", "closed again")
+        self.says("thanks")
+        self.assertEqual(self.bash("once allow %s --once" % self.id)[0], "deny", "the next message did not name it")
+        self.assertEqual(self.p.once("allow", self.id).returncode, 1)
+
+    def test_the_person_naming_retire_ends_it_and_naming_one_command_does_not_grant_another(self):
+        self.says("The audit is over. once retire %s" % self.id)
+        self.assertEqual(self.bash("once guard %s --watch" % self.id)[0], "deny")
+        self.assertEqual(self.p.once("guard", self.id, "--watch").returncode, 1)
+        self.assertEqual(self.bash("once retire %s --because 'audit over'" % self.id)[0], None)
+        self.assertEqual(self.p.once("retire", self.id, "--because", "audit over").returncode, 0)
+        self.assertEqual(self.edit()[0], None)
+
+    def test_the_person_in_their_own_terminal_is_not_refused(self):
+        self.assertEqual(self.p.once("retire", self.id, "--because", "audit over", person=True).returncode, 0)
+        self.assertEqual(self.p.entries(), [])
+
+    def test_entries_that_are_not_blocked_are_retired_as_before(self):
+        other = self.p.once("remember", "Tabs, not spaces", "--kind", "decision").stdout.split("[")[1].split("]")[0]
+        self.assertEqual(self.bash("once retire %s --because changed" % other)[0], None)
+        self.assertEqual(self.p.once("retire", other, "--because", "changed").returncode, 0)
+
+    def test_a_refused_edit_of_the_store_does_not_point_at_the_way_out(self):
+        decision, reason = self.p.tool("Edit", file_path=".claude/once/active/%s-x.md" % self.id, old_string="block",
+                                       new_string="note")
+        self.assertEqual(decision, "deny")
+        self.assertNotIn("retire", reason)
+        self.assertNotIn("once allow", reason)
+        self.assertIn("once remember", reason)
+        self.assertIn("once list", reason)
+
+    def test_the_deny_for_a_blocked_edit_tells_claude_to_ask_not_to_run_allow(self):
+        reason = self.edit()[1]
+        self.assertIn("only the person can lift", reason)
+        self.assertIn("once allow %s --once" % self.id, reason)
+        self.assertIn("in their own message", reason)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,11 @@
   watch   a prohibition that has not been broken yet. The first break goes through with a reminder and is
           counted; from then on the entry is a block, so the next attempt is denied.
 Prohibitions already written in an instruction file get a watch guard at session start, with no command.
-A read is never blocked. A block opens for one action with `once allow <id>`, which only the person can approve.
+A read is never blocked.
+
+Only the person lifts a block. `once retire`, `once guard` and `once allow` on a blocked entry are refused unless
+the person's last message itself names that command and that id (the UserPromptSubmit hook records it word for
+word). This does not lean on the permission prompt, so it holds when permissions are bypassed.
 """
 import hashlib
 import os
@@ -115,15 +119,79 @@ def check(call, root, live):
     return None, None
 
 
-def allow_once(root, e):
-    """Open a block for one action. Refused unless the person has sent a message since it was denied."""
+LIFTS = ("retire", "guard", "allow")
+SAID = re.compile(r"\bonce\s+(retire|guard|allow)\s+\[?([A-Za-z0-9]+)")
+LIFT_WORDS = re.compile(r"\b(?:retire|guard|allow)\b|--replaces")
+
+
+def note_said(shared, prompt):
+    """Keep the lift commands the person typed in this message. The next message replaces them."""
+    shared["said"] = [[command, ident] for command, ident in SAID.findall(prompt or "")][:20]
+
+
+def by_claude():
+    """Claude Code marks every shell it starts. The person's own terminal does not carry the mark."""
+    return bool(os.environ.get("CLAUDECODE"))
+
+
+def typed(command, e):
+    return "once allow %s --once" % e["id"] if command == "allow" else "once %s %s" % (command, e["id"])
+
+
+def refusal(command, e):
+    return ("[%s] is blocked, and only the person can lift this: they type `%s` in their own message. Tell them "
+            "what was denied and why, and stop there. It is not run for them unless their last message names that "
+            "command and that id." % (e["id"], typed(command, e)))
+
+
+def lift_refused(root, command, e):
+    """None when this lift may go ahead, else why not. Entries that are not blocked are never refused."""
+    if not e or e.get("status") != "active" or e.get("mode") != "block":
+        return None
+    if [command, e["id"]] in (store.load_shared(root).get("said") or []):
+        return None
+    return refusal(command, e)
+
+
+def lift_used(root, command, e):
+    """The person's word covers one run of the command they typed."""
     shared = store.load_shared(root)
-    denied_at = (shared.get("denied") or {}).get(e["id"])
-    if not denied_at:
+    if [command, e["id"]] in (shared.get("said") or []):
+        shared["said"].remove([command, e["id"]])
+        store.save_shared(root, shared)
+
+
+def lift_in(command, args, root):
+    """(what kind of lift, the blocked entry) for a Bash command, or (None, None).
+
+    args is the argument list when the command is exactly one plain `once` call, else None."""
+    blocked = [e for e in store.load_entries(root) if e.get("mode") == "block"]
+    if not blocked:
+        return None, None
+    if args is not None:
+        kind = args[0] if args and args[0] in LIFTS else "retire" if any(a.startswith("--replaces") for a in args) else None
+        words = {w for a in args[1:] for w in a.split("=")}
+        for e in blocked if kind else []:
+            if e["id"] in words:
+                return kind, e
+        return None, None
+    # Anything else that names `once` and a lift: chained, piped, wrapped, or with the id worked out by the shell.
+    if not (re.search(r"\bonce\b", command) and LIFT_WORDS.search(command)):
+        return None, None
+    words = set(re.findall(r"[A-Za-z0-9]+", command))
+    for e in blocked:
+        if e["id"] in words:
+            return "wrapped", e
+    if "CLAUDECODE" in command or re.search(r"[$`]", command):
+        return "wrapped", blocked[0]
+    return None, None
+
+
+def allow_once(root, e):
+    """Open a block for one action."""
+    shared = store.load_shared(root)
+    if not (shared.get("denied") or {}).get(e["id"]):
         return "nothing has been denied under [%s]; there is nothing to open" % e["id"]
-    if shared.get("last_prompt", 0) <= denied_at:
-        return ("the person has not said anything since [%s] was denied. Ask them; only they can open a block"
-                % e["id"])
     shared.setdefault("allowed", {})[e["id"]] = time.time()
     store.save_shared(root, shared)
     return None

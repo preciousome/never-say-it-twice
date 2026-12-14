@@ -80,10 +80,12 @@ PROTOCOL = (
     "A prohibition on a folder or a command (\"leave X alone\", \"never run Y\", \"stop doing Z, I have told "
     "you\") is recorded with --block and --paths or --commands: the action is then denied, not asked about again. "
     "When the person has to repeat a rule already on record, `once strike <id>` counts it. A denied action is "
-    "opened only by the person, for one action, with `once allow <id>`. "
+    "opened only by the person, for one action: they type `once allow <id> --once` in their own message, and only "
+    "then is it run, exactly as typed. Until they do, the person is told what was denied and why. "
     "When a command fails because of how the project is set up and another one works, that is recorded with: "
     "once learn --tried '<what failed>' --error '<short error>' --works '<what works>'. "
-    "When the person says something on record is over, `once retire <id> --because \"<reason>\"` ends it. "
+    "When the person says something on record is over, `once retire <id> --because \"<reason>\"` ends it; for a "
+    "blocked entry their message has to name `once retire <id>` itself. "
     "`once why <words or path>` shows what is on record with who, when and why. Before "
     "changing or reversing something on record, the person is told who decided it and why.")
 
@@ -166,6 +168,7 @@ def user_prompt(d, root):
     session["nudged"] = False
     shared = store.load_shared(root)
     shared["last_prompt"] = time.time()
+    guard.note_said(shared, prompt)  # only the person's own words can lift a block
     store.save_shared(root, shared)
     parts = []
     hits = recall(root, session, prompt)
@@ -236,6 +239,21 @@ def tool_call(d, root):
             "cwd": d.get("cwd") or root}
 
 
+def lifts(call, root):
+    """Only the person lifts a block: deny retire, guard and allow on a blocked entry unless their last message
+    names that command and that id. Runs first, and does not depend on the permission mode."""
+    if call["tool"] != "Bash" or "once" not in call["command"]:
+        return None
+    kind, e = guard.lift_in(call["command"], plain_once(call["command"]), root)
+    if not e:
+        return None
+    if kind == "wrapped":
+        return deny("This is a project rule, not a fault: " + guard.refusal("allow", e) + " When they have, the "
+                    "command is run by itself, exactly as they typed it, not inside another command.")
+    problem = guard.lift_refused(root, kind, e)
+    return deny("This is a project rule, not a fault: " + problem) if problem else None
+
+
 def own_cli(call, root):
     """Approve the plugin's own commands that only add or read, so recording never needs a permission prompt."""
     args = plain_once(call["command"]) if call["tool"] == "Bash" else None
@@ -258,7 +276,7 @@ def protect_store(call, root):
                 and plain_once(call["command"]) is None)
     if by_hand or by_shell:
         return deny("This is a project rule, not a fault: files in .claude/once/ are kept by the `once` command. "
-                    "Use `once remember`, `once retire <id>` or `once list`.")
+                    "Use `once remember` to add and `once list` to read.")
     return None
 
 
@@ -299,9 +317,10 @@ def guards(call, root, session):
     verdict, e = guard.check(call, root, until.end_what_is_over(root))
     if verdict == "deny":
         because = ("it was broken before" if e.get("strikes") else "the person stated it as a prohibition")
-        return deny("This is a project rule, not a fault: %s It is blocked because %s. Do not work around it. Only "
-                    "the person can open it, for one action: tell them, and if they say yes, run `once allow %s`, "
-                    "which needs their approval." % (one_line(e, limit=500), because, e["id"]))
+        return deny("This is a project rule, not a fault: %s It is blocked because %s. Do not work around it: only "
+                    "the person can lift this, for one action: they type `once allow %s --once` in their own "
+                    "message. Tell them what was denied and why, and stop there."
+                    % (one_line(e, limit=500), because, e["id"]))
     if verdict == "warn":
         return context("PreToolUse", "[once] That call broke a written rule: %s It went through this once and was "
                        "counted. The next attempt will be denied. If the person did not ask for this change, undo "
@@ -322,7 +341,7 @@ def known_bad_command(call, root, session):
     return None
 
 
-PRE_TOOL_STEPS = [own_cli, protect_store, secret_shield, guards, known_bad_command, scoped_reminders]
+PRE_TOOL_STEPS = [lifts, own_cli, protect_store, secret_shield, guards, known_bad_command, scoped_reminders]
 
 
 def pre_tool(d, root):
