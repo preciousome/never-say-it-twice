@@ -1,0 +1,4 @@
+- **Their words:** "what claude account is this"
+- **What I did:** I ran `claude auth status` to see which account this session is signed in to, and told them: the Aellia office account (Team plan, signed in through claude.ai), using the office config folder.
+- **Files changed:** none (only this log entry).
+- **Where it stands:** done. It was only a question.

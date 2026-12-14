@@ -4,6 +4,9 @@
       "Write(/.worklog/**)",
       "Edit(/.worklog/**)",
       "Bash(date -u:*)"
+    ],
+    "deny": [
+      "Bash(git push:*)"
     ]
   }
 }

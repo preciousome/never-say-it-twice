@@ -2,6 +2,12 @@
 
 A hackathon entry: a Claude Code plugin, built in `solution/`. `./try-plugin <folder>` tries it on another project; `./check` checks the repo before hand-in.
 
+## How we work here
+
+- **Never `git push`.** Not a plain push, a force-push, a tag push, or a push inside a script. The owner pushes by hand.
+- **Commit only when the owner says so.** Otherwise leave changes uncommitted.
+- **No Claude or AI attribution in commit messages.** No `Co-Authored-By: Claude …`, no "Generated with" line.
+
 <work-log>
 <!-- DO NOT EDIT -->
 Keep a work log in `.worklog/` as you go. It is part of the hand-in.
