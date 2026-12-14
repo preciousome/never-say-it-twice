@@ -1,5 +1,8 @@
 {
   "name": "once",
   "version": "0.1.0",
-  "description": "A project memory for Claude Code: say it once; Once remembers it, applies it where it belongs, and lets it go when it ends."
+  "description": "A project memory for Claude Code: say it once; Once remembers it, applies it where it belongs, and lets it go when it ends.",
+  "author": {
+    "name": "preciousome"
+  }
 }
